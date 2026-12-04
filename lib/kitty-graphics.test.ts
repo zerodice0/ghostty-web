@@ -237,6 +237,37 @@ describe('Kitty graphics', () => {
     }
   });
 
+  test.each([1.25, 1.5])('aligns Kitty placements to the CSS cell grid at DPR %f', (dpr) => {
+    const canvas = document.createElement('canvas');
+    const hiDpiCtx = canvas.getContext('2d')!;
+    const measure = spyOn(hiDpiCtx, 'measureText').mockReturnValue({
+      width: 9,
+      actualBoundingBoxAscent: 12,
+      actualBoundingBoxDescent: 3,
+    } as TextMetrics);
+    const getContext = spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValueOnce(hiDpiCtx)
+      .mockReturnValueOnce(hiDpiCtx);
+    const hiDpi = new CanvasRenderer(canvas, { devicePixelRatio: dpr });
+    getContext.mockRestore();
+    measure.mockRestore();
+    const draw = spyOn(hiDpiCtx, 'drawImage');
+    try {
+      term.write('\x1b[2;2H' + apc('a=T,f=32,s=1,v=1,i=74,c=2,r=2,C=1,X=2,Y=4', RGBA));
+      hiDpi.render(term, true);
+
+      expect(draw).toHaveBeenCalledTimes(1);
+      const [x, y, width, height] = draw.mock.calls[0].slice(5) as number[];
+      expect(x).toBeCloseTo(9 + (2 * 9) / Math.round(9 * dpr), 8);
+      expect(y).toBeCloseTo(17 + (4 * 17) / Math.round(17 * dpr), 8);
+      expect(x + width).toBeCloseTo(3 * 9, 8);
+      expect(y + height).toBeCloseTo(3 * 17, 8);
+    } finally {
+      hiDpi.dispose();
+      draw.mockRestore();
+    }
+  });
+
   test('keeps rendering after bitmap allocation fails and retries only a new generation', () => {
     const getContext = HTMLCanvasElement.prototype.getContext;
     let allocations = 0;
@@ -297,6 +328,22 @@ describe('Kitty graphics', () => {
     } finally {
       read.mockRestore();
       contexts.mockRestore();
+    }
+  });
+
+  test('draws images with a WASM build that has no maximum-dimension export', () => {
+    const exportsKey = 'wasm';
+    term.graphics[exportsKey] = {
+      ...term.graphics[exportsKey],
+      ghostty_web_graphics_max_dimension: undefined,
+    };
+    const draw = spyOn(ctx, 'drawImage');
+    try {
+      term.write(place(76));
+      renderer.render(term, true);
+      expect(draw).toHaveBeenCalledTimes(1);
+    } finally {
+      draw.mockRestore();
     }
   });
 
@@ -379,6 +426,25 @@ describe('Kitty graphics', () => {
 });
 
 describe('Kitty graphics terminal configuration', () => {
+  test('limits the encoded APC payload across writes before Base64 decoding', async () => {
+    const term = (await Ghostty.load()).createTerminal(8, 4, { kittyImageStorageLimit: 8 });
+    try {
+      term.write(apc('a=q,i=80,f=32,s=1,v=1', RGBA));
+      expect(term.readResponse()).toBe('\x1b_Gi=80;OK\x1b\\');
+
+      // The decoded eight bytes would fit; only the encoded payload exceeds the limit.
+      const payload = Buffer.alloc(8).toString('base64');
+      term.write(`\x1b_Ga=q,i=81,f=32,s=2,v=1;${payload.slice(0, 8)}`);
+      term.write(`${payload.slice(8)}\x1b\\`);
+      expect(term.readResponse()).toBeNull();
+
+      term.write(apc('a=q,i=82,f=32,s=1,v=1', RGBA));
+      expect(term.readResponse()).toBe('\x1b_Gi=82;OK\x1b\\');
+    } finally {
+      term.free();
+    }
+  });
+
   test('bounds stored images, a chunked transmission, and decompression output', async () => {
     const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyImageStorageLimit: 16 });
     const responses: string[] = [];
@@ -395,9 +461,9 @@ describe('Kitty graphics terminal configuration', () => {
       terminal.write(apc('a=q,i=82,f=32,s=1,v=1', RGBA));
       expect(responses.pop()).toBe('\x1b_Gi=82;OK\x1b\\');
 
-      const compressed = deflateSync(Buffer.alloc(256));
+      const compressed = deflateSync(Buffer.alloc(256)).toString('base64');
       expect(compressed.length).toBeLessThanOrEqual(16);
-      terminal.write(apc('a=T,i=83,f=32,s=64,v=1,o=z', compressed.toString('base64')));
+      terminal.write(apc('a=T,i=83,f=32,s=64,v=1,o=z', compressed));
       expect(responses.pop()).toContain('i=83;EINVAL: decompression failed');
 
       for (const id of [84, 85]) {
@@ -439,7 +505,9 @@ describe('Kitty graphics terminal configuration', () => {
       expect(responses.pop()).toBe('\x1b_Gi=92;OK\x1b\\');
       terminal.write(apc('a=p,i=92,p=2,c=1,r=1,C=1'));
       expect(responses.pop()).toContain('ENOSPC');
-      terminal.write(apc('a=q,i=93,f=32,s=3,v=1', Buffer.alloc(12).toString('base64')));
+      const chunk = Buffer.alloc(6).toString('base64');
+      terminal.write(apc('a=t,i=93,f=32,s=3,v=1,m=1', chunk));
+      terminal.write(apc('m=0', chunk));
       expect(responses.pop()).toContain('i=93;EINVAL');
 
       terminal.write('\x1b[?1049l' + apc('a=d,d=i,i=91,p=1'));

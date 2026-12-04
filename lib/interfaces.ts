@@ -11,7 +11,11 @@ export interface ITerminalOptions {
   cursorStyle?: 'block' | 'underline' | 'bar';
   theme?: ITheme;
   scrollback?: number; // Default: 10000
-  /** Per-screen Kitty image bytes (also caps each transfer). Set at construction; 0 disables Kitty images. Default: 64 MB. */
+  /**
+   * Per-screen Kitty image storage in bytes. Also limits each encoded APC payload,
+   * each assembled transfer, and its decoded output.
+   * Set at construction; 0 disables Kitty images. Default: 64 MB (64,000,000 bytes).
+   */
   kittyImageStorageLimit?: number;
   /** Maximum stored Kitty placements per screen. Set at construction. Default: 4096. */
   kittyPlacementLimit?: number;

@@ -101,7 +101,8 @@ export class GraphicsReader {
   }
 
   getMaxDimension(): number {
-    this.maxImageDimension ??= this.wasm.ghostty_web_graphics_max_dimension?.() ?? 0;
+    this.maxImageDimension ??=
+      this.wasm.ghostty_web_graphics_max_dimension?.() ?? Number.POSITIVE_INFINITY;
     return this.maxImageDimension;
   }
 

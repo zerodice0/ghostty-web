@@ -1,5 +1,5 @@
 diff --git a/src/lib_vt.zig b/src/lib_vt.zig
-index 0625208..8ebdae2 100644
+index 0625208..f7ec873 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
 @@ -434,6 +434,52 @@ comptime {
@@ -55,6 +55,15 @@ index 0625208..8ebdae2 100644
              @export(&alloc.allocBytes, .{ .name = "ghostty_wasm_alloc" });
              @export(&alloc.freeBytes, .{ .name = "ghostty_wasm_free" });
              @export(&alloc.allocOpaque, .{ .name = "ghostty_wasm_alloc_opaque" });
+@@ -590,5 +636,8 @@ test {
+     @import("std").testing.refAllDecls(unicode);
+     if (comptime terminal.options.c_abi) {
+         _ = terminal.c_api;
++        if (comptime terminal.options.kitty_graphics) {
++            _ = @import("terminal/c/web_compat.zig");
++        }
+     }
+ }
 diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
 index 0fd0167..f8d7a3a 100644
 --- a/src/terminal/Screen.zig
@@ -357,10 +366,10 @@ index 3f6b501..f0fbbf8 100644
 
 diff --git a/src/terminal/c/web_compat.zig b/src/terminal/c/web_compat.zig
 new file mode 100644
-index 0000000..8ede943
+index 0000000..dd435ff
 --- /dev/null
 +++ b/src/terminal/c/web_compat.zig
-@@ -0,0 +1,916 @@
+@@ -0,0 +1,977 @@
 +//! Ghostty Web's packed-cell adapter for the libghostty-vt WASM build.
 +
 +const std = @import("std");
@@ -468,8 +477,10 @@ index 0000000..8ede943
 +        }
 +    }
 +    if (comptime build_options.kitty_graphics) {
-+        const image_limit = if (config_) |cfg| cfg.kitty_image_storage_limit else 64 * 1000 * 1000;
++        const image_limit: usize = if (config_) |cfg| cfg.kitty_image_storage_limit else 64 * 1000 * 1000;
 +        t.setKittyGraphicsSizeLimit(alloc, image_limit);
++        // Bound the encoded payload before Kitty decodes or assembles the transfer.
++        _ = terminal_c.set(handle, .apc_max_bytes_kitty, &image_limit);
 +        var limits: @import("../kitty/graphics_image.zig").LoadingImage.Limits = .direct;
 +        limits.transfer_bytes = image_limit;
 +        t.setKittyGraphicsLoadingLimits(limits);
@@ -1276,4 +1287,63 @@ index 0000000..8ede943
 +
 +pub fn freeUsize(ptr: ?[*]u8) callconv(.c) void {
 +    wasm.freeBytes(ptr, @sizeOf(usize));
++}
++
++test "Ghostty Web uses its default Kitty graphics limits without a config" {
++    const ptr = new(8, 4) orelse return error.OutOfMemory;
++    defer free(ptr);
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr));
++    const storage = &wrapper.terminal.screens.active.kitty_images;
++    const apc = &wrapper.handle.?.stream.handler.apc_handler;
++    try std.testing.expectEqual(@as(usize, 64_000_000), storage.total_limit);
++    try std.testing.expectEqual(@as(usize, 64_000_000), storage.image_limits.transfer_bytes);
++    try std.testing.expectEqual(@as(?usize, 64_000_000), apc.max_bytes.get(.kitty));
++    try std.testing.expectEqual(@as(usize, 4096), storage.placement_limit);
++}
++
++test "Ghostty Web discards Kitty APC payloads before buffering at a zero limit" {
++    const config: GhosttyTerminalConfig = std.mem.zeroes(GhosttyTerminalConfig);
++    const ptr = newWithConfig(8, 4, &config) orelse return error.OutOfMemory;
++    defer free(ptr);
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr));
++    const apc = &wrapper.handle.?.stream.handler.apc_handler;
++    try std.testing.expectEqual(@as(?usize, 0), apc.max_bytes.get(.kitty));
++
++    const start = "\x1b_Ga=t,f=32,s=1,v=1,i=1;";
++    write(ptr, start, start.len);
++    try std.testing.expect(apc.state == .kitty);
++    try std.testing.expectEqual(@as(usize, 0), apc.state.kitty.data.capacity);
++    write(ptr, "A", 1);
++    try std.testing.expect(apc.state == .ignore);
++}
++
++test "Ghostty Web reuses a history snapshot without scrolling the viewport" {
++    const ptr = new(8, 4) orelse return error.OutOfMemory;
++    defer free(ptr);
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr));
++    const terminal = wrapper.terminal;
++    setCellSize(ptr, 8, 17);
++    const input = "\x1b[2;1H\x1b_Ga=T,f=32,s=1,v=1,i=1,c=1,r=1,C=1;AP8A/w==\x1b\\\x1b[4;1H\r\n\r\n";
++    write(ptr, input, input.len);
++    _ = renderStateUpdate(ptr);
++
++    // Viewport moves update the compression activity token, even when the
++    // viewport is moved back to the active area before returning to the caller.
++    const before = terminal.compressionActivity();
++    const generation = graphicsBegin(ptr, 1);
++    var placement: GraphicsPlacement = undefined;
++    try std.testing.expect(graphicsNext(ptr, &placement));
++    try std.testing.expectEqual(@as(i32, 0), placement.y);
++    const after = terminal.compressionActivity();
++    try std.testing.expect(before != after);
++
++    try std.testing.expectEqual(generation, graphicsBegin(ptr, 1));
++    try std.testing.expect(graphicsNext(ptr, &placement));
++    try std.testing.expectEqual(@as(i32, 0), placement.y);
++    try std.testing.expectEqual(after, terminal.compressionActivity());
++
++    _ = graphicsBegin(ptr, 2);
++    try std.testing.expect(graphicsNext(ptr, &placement));
++    try std.testing.expectEqual(@as(i32, 1), placement.y);
++    try std.testing.expect(after != terminal.compressionActivity());
 +}

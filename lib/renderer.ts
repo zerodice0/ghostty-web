@@ -522,7 +522,10 @@ export class CanvasRenderer {
     graphics: NonNullable<IRenderable['graphics']>,
     inLayer: (z: number) => boolean
   ): void {
-    const dpr = this.devicePixelRatio;
+    if (!this.cellWidthPx || !this.cellHeightPx) return;
+    // Map the rounded device-pixel cell back onto the CSS-pixel text grid.
+    const scaleX = this.metrics.width / this.cellWidthPx;
+    const scaleY = this.metrics.height / this.cellHeightPx;
     for (const p of placements) {
       if (!inLayer(p.z) || !p.width || !p.height || !p.sourceWidth || !p.sourceHeight) continue;
       let bitmap = this.graphicBitmaps.get(p.generation);
@@ -539,10 +542,10 @@ export class CanvasRenderer {
             p.sourceY,
             p.sourceWidth,
             p.sourceHeight,
-            p.col * this.metrics.width + p.offsetX / dpr,
-            p.row * this.metrics.height + p.offsetY / dpr,
-            p.width / dpr,
-            p.height / dpr
+            p.col * this.metrics.width + p.offsetX * scaleX,
+            p.row * this.metrics.height + p.offsetY * scaleY,
+            p.width * scaleX,
+            p.height * scaleY
           );
           continue;
         }
