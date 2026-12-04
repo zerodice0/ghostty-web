@@ -117,28 +117,37 @@ export class GraphicsReader {
     this.activeFailures()?.set(id, generation);
   }
 
-  private pruneFailedBitmaps(): void {
+  getStorageGeneration(): bigint | undefined {
     const { wasm, storage, scratch } = this;
+    if (!storage) return 0n;
+    if (wasm.ghostty_kitty_graphics_get?.(storage, STORAGE_GENERATION, scratch) === 0) {
+      return new DataView(this.memory.buffer).getBigUint64(scratch, true);
+    }
+  }
+
+  getImageGeneration(id: number): bigint | undefined {
+    const { wasm, storage, scratch } = this;
+    const image = storage && wasm.ghostty_kitty_graphics_image?.(storage, id);
+    if (image && wasm.ghostty_kitty_graphics_image_get?.(image, IMAGE_GENERATION, scratch) === 0) {
+      return new DataView(this.memory.buffer).getBigUint64(scratch, true);
+    }
+  }
+
+  private pruneFailedBitmaps(): void {
     if (!this.failedBitmaps?.some((screen) => screen.size)) return;
     const failures = this.activeFailures();
     if (!failures?.size) return;
-    if (!storage) {
+    if (!this.storage) {
       failures.clear();
       return;
     }
-    if (wasm.ghostty_kitty_graphics_get?.(storage, STORAGE_GENERATION, scratch) !== 0) return;
-    const readGeneration = () => new DataView(this.memory.buffer).getBigUint64(scratch, true);
-    const storageGeneration = readGeneration();
-    if (storageGeneration === this.checkedFailureGeneration) return;
+    const storageGeneration = this.getStorageGeneration();
+    if (storageGeneration === undefined || storageGeneration === this.checkedFailureGeneration) {
+      return;
+    }
     this.checkedFailureGeneration = storageGeneration;
     for (const [id, generation] of failures) {
-      const image = wasm.ghostty_kitty_graphics_image?.(storage, id);
-      if (
-        !image ||
-        wasm.ghostty_kitty_graphics_image_get?.(image, IMAGE_GENERATION, scratch) !== 0 ||
-        readGeneration() !== generation
-      )
-        failures.delete(id);
+      if (this.getImageGeneration(id) !== generation) failures.delete(id);
     }
   }
 

@@ -550,6 +550,7 @@ export interface GhosttyTerminalConfig {
 }
 
 export const DEFAULT_KITTY_IMAGE_STORAGE_LIMIT = 64_000_000;
+export const DEFAULT_KITTY_BITMAP_MEMORY_LIMIT = 64_000_000;
 export const DEFAULT_KITTY_PLACEMENT_LIMIT = 4096;
 
 /** Size of the WASM config: 4 u32 fields, 16 palette u32s, 2 Kitty limit u32s. */

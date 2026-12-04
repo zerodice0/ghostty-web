@@ -11,10 +11,15 @@
  */
 
 import type { ITheme } from './interfaces';
-import { type GraphicsPlacement, type GraphicsReader, copyGraphicsPixels } from './kitty-graphics';
+import {
+  type GraphicsPixels,
+  type GraphicsPlacement,
+  type GraphicsReader,
+  copyGraphicsPixels,
+} from './kitty-graphics';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
-import { CellFlags } from './types';
+import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
 
 // Interface for objects that can be rendered
 export interface IRenderable {
@@ -28,7 +33,8 @@ export interface IRenderable {
   graphics?: Pick<
     GraphicsReader,
     'prepare' | 'getPlacements' | 'getPixels' | 'getMaxDimension' | 'rememberBitmapFailure'
-  >;
+  > &
+    Partial<Pick<GraphicsReader, 'getStorageGeneration' | 'getImageGeneration'>>;
   /**
    * Get the full grapheme string for a cell at (row, col).
    * For cells with grapheme_len > 0, this returns all codepoints combined.
@@ -53,6 +59,20 @@ export interface RendererOptions {
   cursorBlink?: boolean; // Default: false
   theme?: ITheme;
   devicePixelRatio?: number; // Default: window.devicePixelRatio
+  kittyBitmapMemoryLimit?: number; // Default: 64,000,000 bytes
+}
+
+interface GraphicBitmap {
+  canvas: HTMLCanvasElement;
+  id: number;
+  bytes: number;
+}
+
+interface GraphicBitmapFrame {
+  visible: ReadonlySet<bigint>;
+  visibleBytes: number;
+  deferred: Set<bigint>;
+  evictionCandidates?: IterableIterator<[bigint, GraphicBitmap]>;
 }
 
 export interface FontMetrics {
@@ -118,7 +138,12 @@ export class CanvasRenderer {
   private lastGraphicScrollbarOpacity = 0;
   private graphicPlacements?: readonly GraphicsPlacement[];
   private previousGraphics?: IRenderable['graphics'];
-  private graphicBitmaps = new Map<bigint, HTMLCanvasElement | null>();
+  private lastBitmapStorageGeneration?: bigint;
+  private readonly kittyBitmapMemoryLimit: number;
+  private graphicBitmaps = new Map<bigint, GraphicBitmap>();
+  private graphicBitmapFailures = new Set<bigint>();
+  private graphicBitmapBytes = 0;
+  private retryGraphicBitmaps = false;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -165,6 +190,11 @@ export class CanvasRenderer {
     this.cursorBlink = options.cursorBlink ?? false;
     this.theme = { ...DEFAULT_THEME, ...options.theme };
     this.devicePixelRatio = options.devicePixelRatio ?? window.devicePixelRatio ?? 1;
+    this.kittyBitmapMemoryLimit =
+      options.kittyBitmapMemoryLimit ?? DEFAULT_KITTY_BITMAP_MEMORY_LIMIT;
+    if (!Number.isSafeInteger(this.kittyBitmapMemoryLimit) || this.kittyBitmapMemoryLimit < 0) {
+      throw new RangeError('Kitty bitmap memory limit must be a non-negative safe integer');
+    }
 
     // Build color palette (16 ANSI colors)
     this.palette = [
@@ -303,17 +333,24 @@ export class CanvasRenderer {
     const images = buffer.graphics?.getPlacements(historyRows);
     const hasImages = Boolean(images?.length);
     if (this.previousGraphics !== buffer.graphics) {
-      this.pruneGraphicBitmaps();
+      this.clearGraphicBitmaps();
       this.previousGraphics = buffer.graphics;
     }
-    if (hasImages && scrollbarOpacity !== this.lastGraphicScrollbarOpacity) forceAll = true;
+    if (
+      hasImages &&
+      (this.retryGraphicBitmaps || scrollbarOpacity !== this.lastGraphicScrollbarOpacity)
+    ) {
+      forceAll = true;
+    }
+    this.retryGraphicBitmaps = false;
     this.lastGraphicScrollbarOpacity = scrollbarOpacity;
     const removedImages = !hasImages && Boolean(this.graphicPlacements?.length);
     if (images !== this.graphicPlacements) {
       if (hasImages || this.graphicPlacements?.length) forceAll = true;
       this.graphicPlacements = images;
-      this.pruneGraphicBitmaps(images);
+      this.pruneGraphicBitmapFailures(images);
     }
+    if (buffer.graphics && this.graphicBitmapBytes) this.pruneStaleGraphicBitmaps(buffer.graphics);
 
     // Check if buffer needs full redraw (e.g., screen change between normal/alternate)
     if (buffer.needsFullRedraw?.()) {
@@ -467,12 +504,23 @@ export class CanvasRenderer {
         // row. Redrawing only part of a translucent image would double its alpha.
         const lines = Array.from({ length: dims.rows }, (_, y) => getLine(y));
         for (let y = 0; y < dims.rows; y++) this.clearLine(y, dims.cols);
+        const visibleImages = images.filter((p) => this.isGraphicVisible(p, dims));
+        const visible = new Set(visibleImages.map((p) => p.generation));
+        const frame: GraphicBitmapFrame = { visible, visibleBytes: 0, deferred: new Set() };
+        for (const generation of visible) {
+          frame.visibleBytes += this.graphicBitmaps.get(generation)?.bytes ?? 0;
+        }
         const belowBackground = -1073741824; // Kitty's extra background layer.
-        this.drawGraphics(images, buffer.graphics, (z) => z < belowBackground);
+        this.drawGraphics(visibleImages, buffer.graphics, frame, (z) => z < belowBackground);
         lines.forEach((line, y) => line && this.renderLineBackgrounds(line, y));
-        this.drawGraphics(images, buffer.graphics, (z) => z >= belowBackground && z < 0);
+        this.drawGraphics(
+          visibleImages,
+          buffer.graphics,
+          frame,
+          (z) => z >= belowBackground && z < 0
+        );
         lines.forEach((line, y) => line && this.renderLineText(line, y));
-        this.drawGraphics(images, buffer.graphics, (z) => z >= 0);
+        this.drawGraphics(visibleImages, buffer.graphics, frame, (z) => z >= 0);
       }
     } else {
       for (let y = 0; y < dims.rows; y++) {
@@ -507,37 +555,111 @@ export class CanvasRenderer {
     buffer.clearDirty();
   }
 
-  private pruneGraphicBitmaps(placements?: readonly GraphicsPlacement[]): void {
-    if (!this.graphicBitmaps.size) return;
-    const active = new Set(placements?.map((p) => p.generation));
+  private releaseGraphicBitmap(generation: bigint, bitmap: GraphicBitmap): void {
+    bitmap.canvas.width = bitmap.canvas.height = 0;
+    this.graphicBitmapBytes -= bitmap.bytes;
+    this.graphicBitmaps.delete(generation);
+  }
+
+  private clearGraphicBitmaps(): void {
     for (const [generation, bitmap] of this.graphicBitmaps) {
-      if (active.has(generation)) continue;
-      if (bitmap) bitmap.width = bitmap.height = 0;
-      this.graphicBitmaps.delete(generation);
+      this.releaseGraphicBitmap(generation, bitmap);
     }
+    this.graphicBitmapFailures.clear();
+    this.lastBitmapStorageGeneration = undefined;
+  }
+
+  private pruneGraphicBitmapFailures(placements?: readonly GraphicsPlacement[]): void {
+    if (!this.graphicBitmapFailures.size) return;
+    const active = new Set(placements?.map((p) => p.generation));
+    for (const generation of this.graphicBitmapFailures) {
+      if (!active.has(generation)) this.graphicBitmapFailures.delete(generation);
+    }
+  }
+
+  private pruneStaleGraphicBitmaps(graphics: NonNullable<IRenderable['graphics']>): void {
+    const generation = graphics.getStorageGeneration?.();
+    if (generation === undefined || generation === this.lastBitmapStorageGeneration) return;
+    this.lastBitmapStorageGeneration = generation;
+    // A placement can leave the viewport while its pixels are still stored.
+    // Release only generations that are gone from the active screen's storage.
+    if (!graphics.getImageGeneration) return;
+    for (const [cachedGeneration, bitmap] of this.graphicBitmaps) {
+      if (graphics.getImageGeneration(bitmap.id) !== cachedGeneration) {
+        this.releaseGraphicBitmap(cachedGeneration, bitmap);
+      }
+    }
+  }
+
+  private isGraphicVisible(p: GraphicsPlacement, dims: { cols: number; rows: number }): boolean {
+    if (!p.width || !p.height || !p.sourceWidth || !p.sourceHeight) return false;
+    if (!this.cellWidthPx || !this.cellHeightPx) return false;
+    const x = p.col * this.cellWidthPx + p.offsetX;
+    const y = p.row * this.cellHeightPx + p.offsetY;
+    return (
+      x < dims.cols * this.cellWidthPx &&
+      y < dims.rows * this.cellHeightPx &&
+      x + p.width > 0 &&
+      y + p.height > 0
+    );
+  }
+
+  private makeGraphicBitmapRoom(bytes: number, frame: GraphicBitmapFrame): boolean {
+    // Pin every visible bitmap, including those in layers not yet drawn.
+    if (bytes > this.kittyBitmapMemoryLimit - frame.visibleBytes) return false;
+    const target = this.kittyBitmapMemoryLimit - bytes;
+    while (this.graphicBitmapBytes > target) {
+      // Successful draws move their entries to the end of the map (MRU).
+      // Reuse the iterator so every offscreen entry is considered only once per frame.
+      frame.evictionCandidates ??= this.graphicBitmaps.entries();
+      const next = frame.evictionCandidates.next();
+      if (next.done) return false;
+      const [generation, bitmap] = next.value;
+      if (!frame.visible.has(generation)) this.releaseGraphicBitmap(generation, bitmap);
+    }
+    return true;
   }
 
   private drawGraphics(
     placements: readonly GraphicsPlacement[],
     graphics: NonNullable<IRenderable['graphics']>,
+    frame: GraphicBitmapFrame,
     inLayer: (z: number) => boolean
   ): void {
-    if (!this.cellWidthPx || !this.cellHeightPx) return;
+    if (!placements.length) return;
     // Map the rounded device-pixel cell back onto the CSS-pixel text grid.
     const scaleX = this.metrics.width / this.cellWidthPx;
     const scaleY = this.metrics.height / this.cellHeightPx;
     for (const p of placements) {
-      if (!inLayer(p.z) || !p.width || !p.height || !p.sourceWidth || !p.sourceHeight) continue;
+      if (!inLayer(p.z) || frame.deferred.has(p.generation)) continue;
+      if (this.graphicBitmapFailures.has(p.generation)) continue;
       let bitmap = this.graphicBitmaps.get(p.generation);
-      if (bitmap === null) continue;
       try {
         if (bitmap === undefined) {
-          bitmap = this.createGraphicBitmap(graphics, p);
-          if (bitmap) this.graphicBitmaps.set(p.generation, bitmap);
+          const maxDimension = graphics.getMaxDimension();
+          const image = graphics.getPixels(p.id, p.generation);
+          if (image && image.width <= maxDimension && image.height <= maxDimension) {
+            // Budget both the RGBA upload ImageData and the backing canvas, even
+            // though only the canvas is kept after upload.
+            const bytes = image.width * image.height * 8;
+            if (Number.isSafeInteger(bytes) && bytes > 0 && bytes <= this.kittyBitmapMemoryLimit) {
+              if (!this.makeGraphicBitmapRoom(bytes, frame)) {
+                frame.deferred.add(p.generation);
+                continue;
+              }
+              const canvas = this.createGraphicBitmap(image);
+              if (canvas) {
+                bitmap = { canvas, bytes, id: p.id };
+                this.graphicBitmaps.set(p.generation, bitmap);
+                this.graphicBitmapBytes += bytes;
+                frame.visibleBytes += bytes;
+              }
+            }
+          }
         }
         if (bitmap) {
           this.ctx.drawImage(
-            bitmap,
+            bitmap.canvas,
             p.sourceX,
             p.sourceY,
             p.sourceWidth,
@@ -547,25 +669,27 @@ export class CanvasRenderer {
             p.width * scaleX,
             p.height * scaleY
           );
+          this.graphicBitmaps.delete(p.generation);
+          this.graphicBitmaps.set(p.generation, bitmap);
           continue;
         }
       } catch {
-        // The browser may reject an allocation or an unusable backing canvas.
-        // A bad generation must not stop text rendering or the frame loop.
-        if (bitmap) bitmap.width = bitmap.height = 0;
+        // A rejected allocation or unusable canvas must not stop text rendering.
+        if (bitmap) {
+          this.releaseGraphicBitmap(p.generation, bitmap);
+          frame.visibleBytes -= bitmap.bytes;
+          if (frame.deferred.size) {
+            frame.deferred.clear();
+            this.retryGraphicBitmaps = true;
+          }
+        }
       }
-      this.graphicBitmaps.set(p.generation, null);
+      this.graphicBitmapFailures.add(p.generation);
       graphics.rememberBitmapFailure(p.id, p.generation);
     }
   }
 
-  private createGraphicBitmap(
-    graphics: NonNullable<IRenderable['graphics']>,
-    p: GraphicsPlacement
-  ): HTMLCanvasElement | undefined {
-    const maxDimension = graphics.getMaxDimension();
-    const image = graphics.getPixels(p.id, p.generation);
-    if (!image || image.width > maxDimension || image.height > maxDimension) return;
+  private createGraphicBitmap(image: GraphicsPixels): HTMLCanvasElement | undefined {
     const canvas = this.canvas.ownerDocument.createElement('canvas');
     try {
       canvas.width = image.width;
@@ -1092,7 +1216,7 @@ export class CanvasRenderer {
    * Cleanup resources
    */
   public dispose(): void {
-    this.pruneGraphicBitmaps();
+    this.clearGraphicBitmaps();
     this.stopCursorBlink();
   }
 }

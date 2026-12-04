@@ -37,6 +37,7 @@ import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer } from './renderer';
 import { SelectionManager } from './selection-manager';
 import {
+  DEFAULT_KITTY_BITMAP_MEMORY_LIMIT,
   DEFAULT_KITTY_IMAGE_STORAGE_LIMIT,
   DEFAULT_KITTY_PLACEMENT_LIMIT,
   type ILink,
@@ -152,6 +153,7 @@ export class Terminal implements ITerminalCore {
       theme: options.theme ?? {},
       scrollback: options.scrollback ?? 10000,
       kittyImageStorageLimit: options.kittyImageStorageLimit ?? DEFAULT_KITTY_IMAGE_STORAGE_LIMIT,
+      kittyBitmapMemoryLimit: options.kittyBitmapMemoryLimit ?? DEFAULT_KITTY_BITMAP_MEMORY_LIMIT,
       kittyPlacementLimit: options.kittyPlacementLimit ?? DEFAULT_KITTY_PLACEMENT_LIMIT,
       fontSize: options.fontSize ?? 15,
       fontFamily: options.fontFamily ?? 'monospace',
@@ -437,6 +439,7 @@ export class Terminal implements ITerminalCore {
         cursorStyle: this.options.cursorStyle,
         cursorBlink: this.options.cursorBlink,
         theme: this.options.theme,
+        kittyBitmapMemoryLimit: this.options.kittyBitmapMemoryLimit,
       });
 
       // Size canvas to terminal dimensions (use renderer.resize for proper DPI scaling)

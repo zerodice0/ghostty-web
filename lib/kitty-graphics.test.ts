@@ -331,6 +331,38 @@ describe('Kitty graphics', () => {
     }
   });
 
+  test.each([
+    { width: 4000, height: 2000, allocations: 1 }, // Exactly 64,000,000 bytes for both copies.
+    { width: 4000, height: 2001, allocations: 0 }, // Each copy fits; both together do not.
+    { width: 8000, height: 8000, allocations: 0 },
+  ])('checks the default budget before allocating a $width × $height bitmap', (size) => {
+    const read = spyOn(term.graphics, 'getPixels').mockReturnValue({
+      width: size.width,
+      height: size.height,
+      format: 4,
+      bytes: new Uint8Array(1),
+    });
+    const allocate = spyOn(ctx, 'createImageData').mockImplementation(() => {
+      throw new RangeError('avoid allocating a large buffer in this test');
+    });
+    const contexts = spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
+    const text = spyOn(ctx, 'fillText');
+    try {
+      term.write(place(79) + 'X');
+      renderer.render(term, true);
+      renderer.render(term, true);
+      expect(contexts).toHaveBeenCalledTimes(size.allocations);
+      expect(allocate).toHaveBeenCalledTimes(size.allocations);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(text.mock.calls.some(([glyph]) => glyph === 'X')).toBe(true);
+    } finally {
+      text.mockRestore();
+      contexts.mockRestore();
+      allocate.mockRestore();
+      read.mockRestore();
+    }
+  });
+
   test('draws images with a WASM build that has no maximum-dimension export', () => {
     const exportsKey = 'wasm';
     term.graphics[exportsKey] = {
@@ -426,6 +458,144 @@ describe('Kitty graphics', () => {
 });
 
 describe('Kitty graphics terminal configuration', () => {
+  const rendererContext = 'ctx';
+
+  test.each([0, 7, 8])('uses the Terminal bitmap budget of %i bytes', async (limit) => {
+    const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyBitmapMemoryLimit: limit });
+    try {
+      terminal.open(document.createElement('div'));
+      const { renderer, wasmTerm: term } = terminal;
+      const draw = spyOn(renderer![rendererContext], 'drawImage');
+      const contexts = spyOn(HTMLCanvasElement.prototype, 'getContext');
+      try {
+        terminal.write(place(80));
+        renderer!.render(term!, true);
+        const expected = limit === 8 ? 1 : 0;
+        expect(contexts).toHaveBeenCalledTimes(expected);
+        expect(draw).toHaveBeenCalledTimes(expected);
+      } finally {
+        contexts.mockRestore();
+        draw.mockRestore();
+      }
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  test('evicts the least recently drawn offscreen bitmap only when a new one needs room', async () => {
+    const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyBitmapMemoryLimit: 16 });
+    try {
+      terminal.open(document.createElement('div'));
+      const { renderer, wasmTerm: term } = terminal;
+      const draw = spyOn(renderer![rendererContext], 'drawImage');
+      try {
+        terminal.write(place(101, 1) + place(102, 2));
+        renderer!.render(term!);
+        expect(draw).toHaveBeenCalledTimes(2);
+        const [first, second] = draw.mock.calls.map(([canvas]) => canvas as HTMLCanvasElement);
+
+        // Remove only placements, leaving the pixels available in WASM storage.
+        terminal.write(apc('a=d,d=i,i=102'));
+        renderer!.render(term!);
+        expect(draw.mock.calls.at(-1)?.[0]).toBe(first);
+        terminal.write(apc('a=d,d=i,i=101'));
+        renderer!.render(term!);
+        expect([first.width, second.width]).toEqual([1, 1]);
+
+        terminal.write(place(103));
+        renderer!.render(term!);
+        expect([first.width, second.width, second.height]).toEqual([1, 0, 0]);
+        const third = draw.mock.calls.at(-1)?.[0] as HTMLCanvasElement;
+        expect(third).not.toBe(first);
+        expect(third.width).toBe(1);
+
+        terminal.write(apc('a=p,i=101,c=1,r=1,C=1,z=-1'));
+        renderer!.render(term!);
+        expect(draw.mock.calls.at(-2)?.[0]).toBe(first);
+        expect(draw.mock.calls.at(-1)?.[0]).toBe(third);
+      } finally {
+        draw.mockRestore();
+      }
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  test('pins visible bitmaps across layers and draws a deferred image once room opens', async () => {
+    const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyBitmapMemoryLimit: 16 });
+    try {
+      terminal.open(document.createElement('div'));
+      const { renderer, wasmTerm: term } = terminal;
+      const ctx = renderer![rendererContext];
+      const draw = spyOn(ctx, 'drawImage');
+      const text = spyOn(ctx, 'fillText');
+      const failures = spyOn(term!.graphics, 'rememberBitmapFailure');
+      const contexts = spyOn(HTMLCanvasElement.prototype, 'getContext');
+      try {
+        terminal.write(place(104, 1) + place(105, 2));
+        renderer!.render(term!);
+        expect(contexts).toHaveBeenCalledTimes(2);
+        expect(draw).toHaveBeenCalledTimes(2);
+        const [first, second] = draw.mock.calls.map(([canvas]) => canvas as HTMLCanvasElement);
+
+        terminal.write(place(106, -1073741825) + 'X');
+        renderer!.render(term!);
+        expect(contexts).toHaveBeenCalledTimes(2);
+        expect(draw.mock.calls.slice(2).map(([canvas]) => canvas)).toEqual([first, second]);
+        expect(text.mock.calls.some(([glyph]) => glyph === 'X')).toBe(true);
+        expect([first.width, second.width]).toEqual([1, 1]);
+
+        terminal.write(apc('a=d,d=i,i=104') + 'Y');
+        renderer!.render(term!);
+        expect(contexts).toHaveBeenCalledTimes(3);
+        expect(draw).toHaveBeenCalledTimes(6);
+        const deferred = draw.mock.calls[4][0] as HTMLCanvasElement;
+        expect(deferred).not.toBe(first);
+        expect(draw.mock.calls[5][0]).toBe(second);
+        expect([first.width, second.width, deferred.width]).toEqual([0, 1, 1]);
+        expect(text.mock.calls.some(([glyph]) => glyph === 'Y')).toBe(true);
+        expect(failures).not.toHaveBeenCalled();
+      } finally {
+        contexts.mockRestore();
+        failures.mockRestore();
+        text.mockRestore();
+        draw.mockRestore();
+      }
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  test('retries on a clean frame when a later layer frees bitmap budget by failing to draw', async () => {
+    const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyBitmapMemoryLimit: 8 });
+    try {
+      terminal.open(document.createElement('div'));
+      const { renderer, wasmTerm: term } = terminal;
+      const draw = spyOn(renderer![rendererContext], 'drawImage');
+      try {
+        terminal.write(place(107, 1));
+        renderer!.render(term!);
+        expect(draw).toHaveBeenCalledTimes(1);
+        const old = draw.mock.calls[0][0] as HTMLCanvasElement;
+        draw.mockImplementation((source) => {
+          if (source === old) throw new Error('backing canvas failed');
+        });
+
+        terminal.write(place(108, -1073741825));
+        renderer!.render(term!);
+        expect(draw).toHaveBeenCalledTimes(2);
+        expect(old.width).toBe(0);
+        renderer!.render(term!);
+        expect(draw).toHaveBeenCalledTimes(3);
+        expect(draw.mock.calls[2][0]).not.toBe(old);
+      } finally {
+        draw.mockRestore();
+      }
+    } finally {
+      terminal.dispose();
+    }
+  });
+
   test('limits the encoded APC payload across writes before Base64 decoding', async () => {
     const term = (await Ghostty.load()).createTerminal(8, 4, { kittyImageStorageLimit: 8 });
     try {

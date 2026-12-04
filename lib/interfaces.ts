@@ -17,6 +17,12 @@ export interface ITerminalOptions {
    * Set at construction; 0 disables Kitty images. Default: 64 MB (64,000,000 bytes).
    */
   kittyImageStorageLimit?: number;
+  /**
+   * Per-terminal browser bitmap budget in bytes, estimated as two RGBA copies per image
+   * (upload ImageData and backing canvas). Set before open(); 0 disables drawing Kitty
+   * images without affecting WASM storage. Default: 64 MB (64,000,000 bytes).
+   */
+  kittyBitmapMemoryLimit?: number;
   /** Maximum stored Kitty placements per screen. Set at construction. Default: 4096. */
   kittyPlacementLimit?: number;
   fontSize?: number; // Default: 15
