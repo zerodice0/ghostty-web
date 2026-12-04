@@ -1,12 +1,12 @@
-# ghostty-web
+# @zerodice0/ghostty-web
 
-[![NPM Version](https://img.shields.io/npm/v/ghostty-web)](https://npmjs.com/package/ghostty-web) [![NPM Downloads](https://img.shields.io/npm/dw/ghostty-web)](https://npmjs.com/package/ghostty-web) [![npm bundle size](https://img.shields.io/bundlephobia/minzip/ghostty-web)](https://npmjs.com/package/ghostty-web) [![license](https://img.shields.io/github/license/coder/ghostty-web)](./LICENSE)
+This fork of [coder/ghostty-web](https://github.com/coder/ghostty-web) uses Ghostty v1.4.0 and adds Kitty graphics. Set `kittyImageStorageLimit`, `kittyBitmapMemoryLimit`, and `kittyPlacementLimit` on `Terminal` to tune the image storage, bitmap memory, and placement limits.
 
 [Ghostty](https://github.com/ghostty-org/ghostty) for the web with [xterm.js](https://github.com/xtermjs/xterm.js) API compatibility — giving you a proper VT100 implementation in the browser.
 
-- Migrate from xterm by changing your import: `@xterm/xterm` → `ghostty-web`
+- Migrate from xterm by changing your import: `@xterm/xterm` → `@zerodice0/ghostty-web`
 - WASM-compiled parser from Ghostty—the same code that runs the native app
-- Zero runtime dependencies, ~400KB WASM bundle
+- Zero npm runtime dependencies
 
 Originally created for [Mux](https://github.com/coder/mux) (a desktop app for isolated, parallel agentic development), but designed to be used anywhere.
 
@@ -40,7 +40,7 @@ xterm.js reimplements terminal emulation in JavaScript. Every escape sequence, e
 ## Installation
 
 ```bash
-npm install ghostty-web
+npm install @zerodice0/ghostty-web
 ```
 
 ## Usage
@@ -48,7 +48,7 @@ npm install ghostty-web
 ghostty-web aims to be API-compatible with the xterm.js API.
 
 ```javascript
-import { init, Terminal } from 'ghostty-web';
+import { init, Terminal } from '@zerodice0/ghostty-web';
 
 await init();
 
@@ -65,7 +65,11 @@ term.onData((data) => websocket.send(data));
 websocket.onmessage = (e) => term.write(e.data);
 ```
 
-For a comprehensive client <-> server example, refer to the [demo](./demo/index.html#L141).
+To serve the WASM as a separate asset in Vite, import
+`@zerodice0/ghostty-web/ghostty-vt.wasm?url` and pass its URL to
+`Ghostty.load(wasmUrl)`. Then pass the returned instance to `new Terminal({ ghostty })` instead of calling `init()`.
+
+For a comprehensive client <-> server example, refer to the [upstream demo](https://github.com/coder/ghostty-web/blob/main/demo/index.html).
 
 ## Development
 
@@ -79,8 +83,6 @@ bun run build
 
 Run `bun run test:zig` to apply the same patch temporarily and run the native Ghostty Web adapter tests (do not run it alongside the WASM build).
 
-At Coder we're big fans of Ghostty, so kudos to that team for all the amazing work.
-
 ## License
 
-[MIT](./LICENSE)
+[MIT](./LICENSE). See [third-party notices](./THIRD_PARTY_NOTICES.md) for the components distributed in the WASM binary.

@@ -3,7 +3,7 @@
   "configVersion": 0,
   "workspaces": {
     "": {
-      "name": "@cmux/ghostty-terminal",
+      "name": "@zerodice0/ghostty-web",
       "devDependencies": {
         "@biomejs/biome": "^1.9.4",
         "@happy-dom/global-registrator": "^15.11.0",
