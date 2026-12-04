@@ -54,6 +54,7 @@
     "clean": "rm -rf dist",
     "preview": "vite preview",
     "test": "bun test",
+    "test:zig": "./scripts/build-wasm.sh --test",
     "typecheck": "tsc --noEmit",
     "fmt": "prettier --check .",
     "fmt:fix": "prettier --write --cache .",

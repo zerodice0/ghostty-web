@@ -77,6 +77,8 @@ ghostty-web builds the `libghostty-vt` WASM target from the Ghostty v1.4.0 submo
 bun run build
 ```
 
+Run `bun run test:zig` to apply the same patch temporarily and run the native Ghostty Web adapter tests (do not run it alongside the WASM build).
+
 At Coder we're big fans of Ghostty, so kudos to that team for all the amazing work.
 
 ## License

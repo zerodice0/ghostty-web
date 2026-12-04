@@ -460,6 +460,25 @@ describe('Kitty graphics', () => {
 describe('Kitty graphics terminal configuration', () => {
   const rendererContext = 'ctx';
 
+  test('uses native Kitty graphics defaults when no WASM config is needed', async () => {
+    const ghostty = await Ghostty.load();
+    const createTerminal = spyOn(ghostty, 'createTerminal');
+    const terminal = new Terminal({ ghostty });
+    try {
+      // Terminal initializes theme to an empty object. Unset it to take the no-config path.
+      terminal.options.theme = undefined;
+      terminal.open(document.createElement('div'));
+      expect(createTerminal.mock.calls).toEqual([[terminal.cols, terminal.rows, undefined]]);
+
+      const term = terminal.wasmTerm!;
+      term.write(apc('a=q,i=79,f=32,s=1,v=1', RGBA));
+      expect(term.readResponse()).toBe('\x1b_Gi=79;OK\x1b\\');
+    } finally {
+      createTerminal.mockRestore();
+      terminal.dispose();
+    }
+  });
+
   test.each([0, 7, 8])('uses the Terminal bitmap budget of %i bytes', async (limit) => {
     const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyBitmapMemoryLimit: limit });
     try {
@@ -559,6 +578,38 @@ describe('Kitty graphics terminal configuration', () => {
         contexts.mockRestore();
         failures.mockRestore();
         text.mockRestore();
+        draw.mockRestore();
+      }
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  test('does not retry a deferred bitmap on unchanged frames', async () => {
+    const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyBitmapMemoryLimit: 8 });
+    try {
+      terminal.open(document.createElement('div'));
+      const { renderer, wasmTerm: term } = terminal;
+      const draw = spyOn(renderer![rendererContext], 'drawImage');
+      const read = spyOn(term!.graphics, 'getPixels');
+      try {
+        terminal.write('\x1b[?25l' + place(109, 1));
+        renderer!.render(term!);
+        const [bitmap] = draw.mock.calls[0];
+
+        // The single cached, visible bitmap leaves no room for the new placement.
+        terminal.write(place(110, -1073741825));
+        renderer!.render(term!);
+        expect(read.mock.calls.map(([id]) => id)).toEqual([109, 110]);
+        expect(draw.mock.calls.map(([canvas]) => canvas)).toEqual([bitmap, bitmap]);
+
+        for (let frame = 0; frame < 2; frame++) {
+          renderer!.render(term!);
+          expect(read).toHaveBeenCalledTimes(2);
+          expect(draw).toHaveBeenCalledTimes(2);
+        }
+      } finally {
+        read.mockRestore();
         draw.mockRestore();
       }
     } finally {
