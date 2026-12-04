@@ -11,6 +11,10 @@ export interface ITerminalOptions {
   cursorStyle?: 'block' | 'underline' | 'bar';
   theme?: ITheme;
   scrollback?: number; // Default: 10000
+  /** Per-screen Kitty image bytes (also caps each transfer). Set at construction; 0 disables Kitty images. Default: 64 MB. */
+  kittyImageStorageLimit?: number;
+  /** Maximum stored Kitty placements per screen. Set at construction. Default: 4096. */
+  kittyPlacementLimit?: number;
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
   allowTransparency?: boolean;

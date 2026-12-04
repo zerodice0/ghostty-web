@@ -25,7 +25,10 @@ export interface IRenderable {
   /** Returns true if a full redraw is needed (e.g., screen change) */
   needsFullRedraw?(): boolean;
   clearDirty(): void;
-  graphics?: Pick<GraphicsReader, 'prepare' | 'getPlacements' | 'getPixels'>;
+  graphics?: Pick<
+    GraphicsReader,
+    'prepare' | 'getPlacements' | 'getPixels' | 'getMaxDimension' | 'rememberBitmapFailure'
+  >;
   /**
    * Get the full grapheme string for a cell at (row, col).
    * For cells with grapheme_len > 0, this returns all codepoints combined.
@@ -103,6 +106,8 @@ export class CanvasRenderer {
   private theme: Required<ITheme>;
   private devicePixelRatio: number;
   private metrics: FontMetrics;
+  private cellWidthPx = 0;
+  private cellHeightPx = 0;
   private palette: string[];
 
   // Cursor blinking state
@@ -113,7 +118,7 @@ export class CanvasRenderer {
   private lastGraphicScrollbarOpacity = 0;
   private graphicPlacements?: readonly GraphicsPlacement[];
   private previousGraphics?: IRenderable['graphics'];
-  private graphicBitmaps = new Map<bigint, HTMLCanvasElement>();
+  private graphicBitmaps = new Map<bigint, HTMLCanvasElement | null>();
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -215,6 +220,10 @@ export class CanvasRenderer {
     const height = Math.ceil(ascent + descent) + 2;
     const baseline = Math.ceil(ascent) + 1; // Offset baseline by half the padding
 
+    // Kitty geometry uses device pixels, as in native Ghostty. Text and the
+    // scaled canvas context continue to use CSS pixels.
+    this.cellWidthPx = Math.round(width * this.devicePixelRatio);
+    this.cellHeightPx = Math.round(height * this.devicePixelRatio);
     return { width, height, baseline };
   }
 
@@ -281,12 +290,16 @@ export class CanvasRenderer {
     // Store buffer reference for grapheme lookups in renderCell
     this.currentBuffer = buffer;
 
-    buffer.graphics?.prepare(this.metrics.width, this.metrics.height);
+    buffer.graphics?.prepare(this.cellWidthPx, this.cellHeightPx);
     // getCursor() refreshes the native render state, including image placements.
     const cursor = buffer.getCursor();
     const dims = buffer.getDimensions();
     const scrollbackLength = scrollbackProvider ? scrollbackProvider.getScrollbackLength() : 0;
     const historyRows = Math.min(scrollbackLength, Math.floor(viewportY));
+    const getLine = (y: number): GhosttyCell[] | null =>
+      y < historyRows && scrollbackProvider
+        ? scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y)
+        : buffer.getLine(y - historyRows);
     const images = buffer.graphics?.getPlacements(historyRows);
     const hasImages = Boolean(images?.length);
     if (this.previousGraphics !== buffer.graphics) {
@@ -386,24 +399,7 @@ export class CanvasRenderer {
       // Find rows containing the old or new hovered hyperlink
       // Must check the correct buffer based on viewportY (scrollback vs screen)
       for (let y = 0; y < dims.rows; y++) {
-        let line: GhosttyCell[] | null = null;
-
-        // Same logic as rendering: fetch from scrollback or screen
-        if (viewportY > 0) {
-          if (y < viewportY && scrollbackProvider) {
-            // This row is from scrollback
-            // Floor viewportY for array access (handles fractional values during smooth scroll)
-            const scrollbackOffset = scrollbackLength - Math.floor(viewportY) + y;
-            line = scrollbackProvider.getScrollbackLine(scrollbackOffset);
-          } else {
-            // This row is from visible screen
-            const screenRow = y - Math.floor(viewportY);
-            line = buffer.getLine(screenRow);
-          }
-        } else {
-          // At bottom - fetch from visible screen
-          line = buffer.getLine(y);
-        }
+        const line = getLine(y);
 
         if (line) {
           for (const cell of line) {
@@ -462,11 +458,6 @@ export class CanvasRenderer {
       }
     }
 
-    const getLine = (y: number): GhosttyCell[] | null =>
-      y < historyRows && scrollbackProvider
-        ? scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y)
-        : buffer.getLine(y - historyRows);
-
     if (removedImages || (hasImages && rowsToRender.size)) {
       this.ctx.clearRect(0, 0, dims.cols * this.metrics.width, dims.rows * this.metrics.height);
     }
@@ -521,45 +512,74 @@ export class CanvasRenderer {
     const active = new Set(placements?.map((p) => p.generation));
     for (const [generation, bitmap] of this.graphicBitmaps) {
       if (active.has(generation)) continue;
-      bitmap.width = bitmap.height = 0;
+      if (bitmap) bitmap.width = bitmap.height = 0;
       this.graphicBitmaps.delete(generation);
     }
   }
 
   private drawGraphics(
     placements: readonly GraphicsPlacement[],
-    graphics: Pick<GraphicsReader, 'getPixels'>,
+    graphics: NonNullable<IRenderable['graphics']>,
     inLayer: (z: number) => boolean
   ): void {
+    const dpr = this.devicePixelRatio;
     for (const p of placements) {
       if (!inLayer(p.z) || !p.width || !p.height || !p.sourceWidth || !p.sourceHeight) continue;
       let bitmap = this.graphicBitmaps.get(p.generation);
-      if (!bitmap) {
-        const image = graphics.getPixels(p.id);
-        if (!image) continue;
-        const canvas = this.canvas.ownerDocument.createElement('canvas');
-        canvas.width = image.width;
-        canvas.height = image.height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
-        const pixels = ctx.createImageData(image.width, image.height);
-        if (!copyGraphicsPixels(image, pixels.data)) continue;
-        ctx.putImageData(pixels, 0, 0);
-        this.graphicBitmaps.set(p.generation, canvas);
-        bitmap = canvas;
+      if (bitmap === null) continue;
+      try {
+        if (bitmap === undefined) {
+          bitmap = this.createGraphicBitmap(graphics, p);
+          if (bitmap) this.graphicBitmaps.set(p.generation, bitmap);
+        }
+        if (bitmap) {
+          this.ctx.drawImage(
+            bitmap,
+            p.sourceX,
+            p.sourceY,
+            p.sourceWidth,
+            p.sourceHeight,
+            p.col * this.metrics.width + p.offsetX / dpr,
+            p.row * this.metrics.height + p.offsetY / dpr,
+            p.width / dpr,
+            p.height / dpr
+          );
+          continue;
+        }
+      } catch {
+        // The browser may reject an allocation or an unusable backing canvas.
+        // A bad generation must not stop text rendering or the frame loop.
+        if (bitmap) bitmap.width = bitmap.height = 0;
       }
-      this.ctx.drawImage(
-        bitmap,
-        p.sourceX,
-        p.sourceY,
-        p.sourceWidth,
-        p.sourceHeight,
-        p.col * this.metrics.width + p.offsetX,
-        p.row * this.metrics.height + p.offsetY,
-        p.width,
-        p.height
-      );
+      this.graphicBitmaps.set(p.generation, null);
+      graphics.rememberBitmapFailure(p.id, p.generation);
     }
+  }
+
+  private createGraphicBitmap(
+    graphics: NonNullable<IRenderable['graphics']>,
+    p: GraphicsPlacement
+  ): HTMLCanvasElement | undefined {
+    const maxDimension = graphics.getMaxDimension();
+    const image = graphics.getPixels(p.id, p.generation);
+    if (!image || image.width > maxDimension || image.height > maxDimension) return;
+    const canvas = this.canvas.ownerDocument.createElement('canvas');
+    try {
+      canvas.width = image.width;
+      canvas.height = image.height;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const pixels = ctx.createImageData(image.width, image.height);
+        if (copyGraphicsPixels(image, pixels.data)) {
+          ctx.putImageData(pixels, 0, 0);
+          return canvas;
+        }
+      }
+    } catch (error) {
+      canvas.width = canvas.height = 0;
+      throw error;
+    }
+    canvas.width = canvas.height = 0;
   }
 
   /**

@@ -36,7 +36,12 @@ import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
 import { CanvasRenderer } from './renderer';
 import { SelectionManager } from './selection-manager';
-import type { ILink, ILinkProvider } from './types';
+import {
+  DEFAULT_KITTY_IMAGE_STORAGE_LIMIT,
+  DEFAULT_KITTY_PLACEMENT_LIMIT,
+  type ILink,
+  type ILinkProvider,
+} from './types';
 
 // ============================================================================
 // Terminal Class
@@ -146,6 +151,8 @@ export class Terminal implements ITerminalCore {
       cursorStyle: options.cursorStyle ?? 'block',
       theme: options.theme ?? {},
       scrollback: options.scrollback ?? 10000,
+      kittyImageStorageLimit: options.kittyImageStorageLimit ?? DEFAULT_KITTY_IMAGE_STORAGE_LIMIT,
+      kittyPlacementLimit: options.kittyPlacementLimit ?? DEFAULT_KITTY_PLACEMENT_LIMIT,
       fontSize: options.fontSize ?? 15,
       fontFamily: options.fontFamily ?? 'monospace',
       allowTransparency: options.allowTransparency ?? false,
@@ -251,8 +258,9 @@ export class Terminal implements ITerminalCore {
     this.canvas.style.width = `${metrics.width * this.cols}px`;
     this.canvas.style.height = `${metrics.height * this.rows}px`;
 
-    // Force full re-render with new font
+    // Force full re-render with new font and deliver any mode 2048 report now.
     this.renderer.render(this.wasmTerm, true, this.viewportY, this);
+    this.processTerminalResponses();
   }
 
   /**
@@ -288,11 +296,14 @@ export class Terminal implements ITerminalCore {
    * Convert terminal options to WASM terminal config.
    */
   private buildWasmConfig(): GhosttyTerminalConfig | undefined {
-    const theme = this.options.theme;
-    const scrollback = this.options.scrollback;
+    const { theme, scrollback, kittyImageStorageLimit, kittyPlacementLimit } = this.options;
 
-    // If no theme and default scrollback, use defaults
-    if (!theme && scrollback === 10000) {
+    if (
+      !theme &&
+      scrollback === 10000 &&
+      kittyImageStorageLimit === DEFAULT_KITTY_IMAGE_STORAGE_LIMIT &&
+      kittyPlacementLimit === DEFAULT_KITTY_PLACEMENT_LIMIT
+    ) {
       return undefined;
     }
 
@@ -320,6 +331,8 @@ export class Terminal implements ITerminalCore {
 
     return {
       scrollbackLimit: scrollback,
+      kittyImageStorageLimit,
+      kittyPlacementLimit,
       fgColor: this.parseColorToHex(theme?.foreground),
       bgColor: this.parseColorToHex(theme?.background),
       cursorColor: this.parseColorToHex(theme?.cursor),
@@ -710,6 +723,8 @@ export class Terminal implements ITerminalCore {
       console.error('Terminal resize failed:', e);
     }
 
+    // Resize can generate mode 2048 reports without receiving a write.
+    this.processTerminalResponses();
     // Flush any writes that were queued during resize, then restart render loop
     this.flushWriteQueue();
     this.startRenderLoop();

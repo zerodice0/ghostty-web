@@ -33,15 +33,24 @@ const IMAGE_HEIGHT = 4;
 const IMAGE_FORMAT = 5;
 const IMAGE_DATA_PTR = 7;
 const IMAGE_DATA_LEN = 8;
+const IMAGE_GENERATION = 9;
+const STORAGE_GENERATION = 2;
 
 interface GraphicsWasmExports
-  extends Pick<GhosttyWasmExports, 'ghostty_wasm_alloc_u8_array' | 'ghostty_wasm_free_u8_array'> {
+  extends Pick<
+    GhosttyWasmExports,
+    | 'ghostty_wasm_alloc_u8_array'
+    | 'ghostty_wasm_free_u8_array'
+    | 'ghostty_web_terminal_is_alternate_screen'
+  > {
   ghostty_web_terminal_set_cell_size?(
     terminal: TerminalHandle,
     width: number,
     height: number
   ): void;
+  ghostty_web_graphics_max_dimension?(): number;
   ghostty_web_graphics_storage?(terminal: TerminalHandle): number;
+  ghostty_kitty_graphics_get?(storage: number, key: number, out: number): number;
   ghostty_web_graphics_begin?(terminal: TerminalHandle, historyRows: number): bigint;
   ghostty_web_graphics_next?(terminal: TerminalHandle, out: number): number;
   ghostty_kitty_graphics_image?(storage: number, id: number): number;
@@ -59,6 +68,11 @@ export class GraphicsReader {
   private placements = EMPTY;
   private cellWidth = 0;
   private cellHeight = 0;
+  private maxImageDimension?: number;
+  // Keeping one failed generation per live image bounds this cache by WASM storage.
+  // The inactive screen and offscreen placements can become visible again unchanged.
+  private failedBitmaps?: [Map<number, bigint>, Map<number, bigint>];
+  private checkedFailureGeneration?: bigint;
 
   constructor(
     private wasm: GraphicsWasmExports,
@@ -86,9 +100,52 @@ export class GraphicsReader {
     }
   }
 
+  getMaxDimension(): number {
+    this.maxImageDimension ??= this.wasm.ghostty_web_graphics_max_dimension?.() ?? 0;
+    return this.maxImageDimension;
+  }
+
+  private activeFailures(): Map<number, bigint> | undefined {
+    return this.failedBitmaps?.[
+      Number(this.wasm.ghostty_web_terminal_is_alternate_screen(this.terminal))
+    ];
+  }
+
+  rememberBitmapFailure(id: number, generation: bigint): void {
+    this.failedBitmaps ??= [new Map(), new Map()];
+    this.activeFailures()?.set(id, generation);
+  }
+
+  private pruneFailedBitmaps(): void {
+    const { wasm, storage, scratch } = this;
+    if (!this.failedBitmaps?.some((screen) => screen.size)) return;
+    const failures = this.activeFailures();
+    if (!failures?.size) return;
+    if (!storage) {
+      failures.clear();
+      return;
+    }
+    if (wasm.ghostty_kitty_graphics_get?.(storage, STORAGE_GENERATION, scratch) !== 0) return;
+    const readGeneration = () => new DataView(this.memory.buffer).getBigUint64(scratch, true);
+    const storageGeneration = readGeneration();
+    if (storageGeneration === this.checkedFailureGeneration) return;
+    this.checkedFailureGeneration = storageGeneration;
+    for (const [id, generation] of failures) {
+      const image = wasm.ghostty_kitty_graphics_image?.(storage, id);
+      if (
+        !image ||
+        wasm.ghostty_kitty_graphics_image_get?.(image, IMAGE_GENERATION, scratch) !== 0 ||
+        readGeneration() !== generation
+      )
+        failures.delete(id);
+    }
+  }
+
   getPlacements(historyRows: number): readonly GraphicsPlacement[] {
     const { wasm, terminal, storage, scratch } = this;
     if (!storage || !scratch) {
+      if (this.previousStorage && !storage) this.pruneFailedBitmaps();
+      this.previousStorage = 0;
       this.generation = undefined;
       this.placements = EMPTY;
       return EMPTY;
@@ -102,6 +159,7 @@ export class GraphicsReader {
     ) {
       return this.placements;
     }
+    this.pruneFailedBitmaps();
     const placements: GraphicsPlacement[] = [];
     const view = new DataView(this.memory.buffer, scratch, PLACEMENT_SIZE);
     const signed = (offset: number) => view.getInt32(offset, true);
@@ -131,9 +189,10 @@ export class GraphicsReader {
     return this.placements;
   }
 
-  getPixels(id: number): GraphicsPixels | undefined {
+  getPixels(id: number, generation?: bigint): GraphicsPixels | undefined {
     const { wasm, storage, scratch } = this;
     if (!storage || !scratch) return;
+    if (generation !== undefined && this.activeFailures()?.get(id) === generation) return;
     const image = wasm.ghostty_kitty_graphics_image?.(storage, id);
     if (!image) return;
     const field = (key: number): number => {
@@ -152,6 +211,7 @@ export class GraphicsReader {
   dispose(): void {
     if (this.scratch) this.wasm.ghostty_wasm_free_u8_array(this.scratch, PLACEMENT_SIZE);
     this.scratch = 0;
+    this.failedBitmaps = undefined;
   }
 }
 

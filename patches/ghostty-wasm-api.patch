@@ -1,8 +1,8 @@
 diff --git a/src/lib_vt.zig b/src/lib_vt.zig
-index 0625208..eb56279 100644
+index 0625208..8ebdae2 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
-@@ -434,6 +434,51 @@ comptime {
+@@ -434,6 +434,52 @@ comptime {
          // On Wasm we need to export our allocator convenience functions.
          if (builtin.target.cpu.arch.isWasm()) {
              const alloc = @import("lib/allocator/wasm.zig");
@@ -14,6 +14,7 @@ index 0625208..eb56279 100644
 +            @export(&web.resize, .{ .name = "ghostty_web_terminal_resize" });
 +            if (features.kitty_graphics) {
 +                @export(&web.setCellSize, .{ .name = "ghostty_web_terminal_set_cell_size" });
++                @export(&web.graphicsMaxDimension, .{ .name = "ghostty_web_graphics_max_dimension" });
 +                @export(&web.graphicsStorage, .{ .name = "ghostty_web_graphics_storage" });
 +                @export(&web.graphicsBegin, .{ .name = "ghostty_web_graphics_begin" });
 +                @export(&web.graphicsNext, .{ .name = "ghostty_web_graphics_next" });
@@ -54,6 +55,70 @@ index 0625208..eb56279 100644
              @export(&alloc.allocBytes, .{ .name = "ghostty_wasm_alloc" });
              @export(&alloc.freeBytes, .{ .name = "ghostty_wasm_free" });
              @export(&alloc.allocOpaque, .{ .name = "ghostty_wasm_alloc_opaque" });
+diff --git a/src/terminal/Screen.zig b/src/terminal/Screen.zig
+index 0fd0167..f8d7a3a 100644
+--- a/src/terminal/Screen.zig
++++ b/src/terminal/Screen.zig
+@@ -277,6 +277,9 @@ pub const Options = struct {
+         .lib => 10 * 1000 * 1000, // 10MB
+     },
+
++    /// Maximum number of stored Kitty placements for this screen.
++    kitty_placement_limit: usize = std.math.maxInt(usize),
++
+     /// The limits for what medium types are allowed for Kitty image loading.
+     kitty_image_loading_limits: if (build_options.kitty_graphics)
+         kitty.graphics.LoadingImage.Limits
+@@ -341,6 +344,7 @@ pub fn init(
+             opts.kitty_image_storage_limit,
+         );
+         result.kitty_images.image_limits = opts.kitty_image_loading_limits;
++        result.kitty_images.placement_limit = opts.kitty_placement_limit;
+     }
+
+     return result;
+@@ -453,6 +457,7 @@ pub fn reset(self: *Screen) void {
+         // Reset kitty graphics storage
+         const image_limits = self.kitty_images.image_limits;
+         const total_limit = self.kitty_images.total_limit;
++        const placement_limit = self.kitty_images.placement_limit;
+         const dirty = self.kitty_images.dirty;
+         self.kitty_images.deinit(self.alloc, self);
+         self.kitty_images = .{
+@@ -463,6 +468,7 @@ pub fn reset(self: *Screen) void {
+             .dirty = dirty,
+             .image_limits = image_limits,
+             .total_limit = total_limit,
++            .placement_limit = placement_limit,
+         };
+         self.kitty_images.markDirty();
+     }
+diff --git a/src/terminal/Terminal.zig b/src/terminal/Terminal.zig
+index 8b2db56..1f13e49 100644
+--- a/src/terminal/Terminal.zig
++++ b/src/terminal/Terminal.zig
+@@ -4269,6 +4269,10 @@ pub fn resize(
+                     primary.kitty_images.total_limit
+                 else
+                     0,
++                .kitty_placement_limit = if (comptime build_options.kitty_graphics)
++                    primary.kitty_images.placement_limit
++                else
++                    std.math.maxInt(usize),
+                 .kitty_image_loading_limits = if (comptime build_options.kitty_graphics)
+                     primary.kitty_images.image_limits
+                 else {},
+@@ -4946,6 +4950,10 @@ pub fn switchScreen(self: *Terminal, key: ScreenSet.Key) !?*Screen {
+                     primary.kitty_images.total_limit
+                 else
+                     0,
++                .kitty_placement_limit = if (comptime build_options.kitty_graphics)
++                    primary.kitty_images.placement_limit
++                else
++                    std.math.maxInt(usize),
+                 .kitty_image_loading_limits = if (comptime build_options.kitty_graphics)
+                     primary.kitty_images.image_limits
+                 else {},
 diff --git a/src/terminal/build_options.zig b/src/terminal/build_options.zig
 index 628ecbd..58a014a 100644
 --- a/src/terminal/build_options.zig
@@ -75,11 +140,83 @@ index 628ecbd..58a014a 100644
          return self.features.kitty_graphics;
      }
 
+diff --git a/src/terminal/kitty/graphics_exec.zig b/src/terminal/kitty/graphics_exec.zig
+index 13bdaf1..e93939a 100644
+--- a/src/terminal/kitty/graphics_exec.zig
++++ b/src/terminal/kitty/graphics_exec.zig
+@@ -389,7 +389,10 @@ fn display(
+         p,
+     ) catch |err| {
+         p.deinit(terminal.screens.active);
+-        encodeError(&result, err);
++        switch (err) {
++            error.PlacementLimitReached => result.message = "ENOSPC: placement storage full",
++            else => |e| encodeError(&result, e),
++        }
+         return result;
+     };
+
+@@ -477,6 +480,8 @@ fn transmitAnimationFrame(
+         // but this is for a subsequent frame.
+         var result = loading.response;
+         loading.addData(alloc, cmd.data) catch |err| {
++            loading.destroy(alloc);
++            storage.loading = null;
+             encodeError(&result, err);
+             return result;
+         };
+@@ -1022,7 +1027,11 @@ fn loadAndAddImage(
+     var loading: LoadingImage = if (storage.loading) |loading| loading: {
+         // Note: we do NOT want to call "cmd.toOwnedData" here because
+         // we're _copying_ the data. We want the command data to be freed.
+-        try loading.addData(alloc, cmd.data);
++        loading.addData(alloc, cmd.data) catch |err| {
++            loading.destroy(alloc);
++            storage.loading = null;
++            return err;
++        };
+
+         // If we have more then we're done
+         if (t.more_chunks) return .{ .image = loading.image, .more = true };
 diff --git a/src/terminal/kitty/graphics_image.zig b/src/terminal/kitty/graphics_image.zig
-index d0e3252..e1c8c88 100644
+index d0e3252..2122485 100644
 --- a/src/terminal/kitty/graphics_image.zig
 +++ b/src/terminal/kitty/graphics_image.zig
-@@ -152,6 +152,10 @@ pub const LoadingImage = struct {
+@@ -17,7 +17,7 @@ const LimitedAllocator = @import("../../datastruct/main.zig").LimitedAllocator;
+ const log = std.log.scoped(.kitty_gfx);
+
+ /// Maximum width or height of an image. Taken directly from Kitty.
+-const max_dimension = 10000;
++pub const max_dimension = 10000;
+
+ /// Maximum size in bytes, taken from Kitty.
+ const max_size = 400 * 1024 * 1024; // 400MB
+@@ -33,6 +33,7 @@ pub const LoadingImage = struct {
+
+     /// The data that is being built up.
+     data: std.ArrayListUnmanaged(u8) = .empty,
++    max_data_bytes: usize = max_size,
+
+     /// This is non-null when a transmit and display command is given
+     /// so that we display the image after it is fully loaded.
+@@ -86,6 +87,8 @@ pub const LoadingImage = struct {
+             disabled: void,
+         },
+         shared_memory: bool,
++        /// Maximum encoded or decoded bytes of an individual transfer.
++        transfer_bytes: usize = max_size,
+
+         /// Enables all filesystem-related image transmission mediums. `path`
+         /// is the temporary directory to expect files in when files are
+@@ -133,6 +136,7 @@ pub const LoadingImage = struct {
+                 .metadata = .{ .transient = t.usage.transient },
+             },
+
++            .max_data_bytes = @min(max_size, limits.transfer_bytes),
+             .display = cmd.display(),
+             .quiet = cmd.quiet,
+             .response = .{
+@@ -152,6 +156,10 @@ pub const LoadingImage = struct {
              return result;
          }
 
@@ -90,6 +227,111 @@ index d0e3252..e1c8c88 100644
          // Verify our capabilities and limits allow this.
          {
              // Special case if we don't support decoding PNGs and the format
+@@ -550,18 +558,16 @@ pub const LoadingImage = struct {
+         // If no data, skip
+         if (data.len == 0) return;
+
+-        // If our data would get too big, return an error
+-        if (self.data.items.len + data.len > max_size) {
+-            log.warn("image data too large max_size={}", .{max_size});
+-            return error.InvalidData;
+-        }
+-
+-        // Ensure we have enough room to add the data
+-        // to the end of the ArrayList before doing so.
+-        try self.data.ensureUnusedCapacity(alloc, data.len);
+-
+         const start_i = self.data.items.len;
+-        self.data.items.len = start_i + data.len;
++        if (data.len > self.max_data_bytes - start_i) return error.InvalidData;
++        const end_i = start_i + data.len;
++
++        // Clamp the allocation as well as the payload length.
++        if (end_i > self.data.capacity) try self.data.ensureTotalCapacityPrecise(
++            alloc,
++            @min(self.max_data_bytes, @max(end_i, self.data.capacity +| (self.data.capacity / 2 + 8))),
++        );
++        self.data.items.len = end_i;
+         fastmem.copy(u8, self.data.items[start_i..], data);
+     }
+
+@@ -661,12 +667,12 @@ pub const LoadingImage = struct {
+                 pixels,
+                 command.Transmission.formatBpp(self.image.format),
+             ) catch break :hint null;
+-            break :hint if (bytes <= max_size) bytes else null;
++            break :hint if (bytes <= self.max_data_bytes) bytes else null;
+         };
+         const decompressed = wuffs.zlib.decode(
+             alloc,
+             self.data.items,
+-            max_size,
++            self.max_data_bytes,
+             size_hint,
+         ) catch |err| switch (err) {
+             error.OutOfMemory => return error.OutOfMemory,
+@@ -687,7 +693,7 @@ pub const LoadingImage = struct {
+         const decode_png_fn = sys.decode_png orelse
+             return error.UnsupportedFormat;
+
+-        var limited: LimitedAllocator = .init(alloc, max_size);
++        var limited: LimitedAllocator = .init(alloc, self.max_data_bytes);
+         const decode_alloc = limited.allocator();
+         const result = decode_png_fn(
+             decode_alloc,
+@@ -701,15 +707,12 @@ pub const LoadingImage = struct {
+         };
+         defer decode_alloc.free(result.data);
+
+-        if (result.data.len > max_size) {
+-            log.warn("png image too large size={} max_size={}", .{ result.data.len, max_size });
+-            return error.InvalidData;
+-        }
++        if (result.data.len > self.max_data_bytes) return error.InvalidData;
+
+-        // Replace our data
++        // Replace our data without growing past the transfer budget.
+         self.data.deinit(alloc);
+         self.data = .empty;
+-        try self.data.ensureUnusedCapacity(alloc, result.data.len);
++        try self.data.ensureTotalCapacityPrecise(alloc, result.data.len);
+         try self.data.appendSlice(alloc, result.data[0..result.data.len]);
+
+         // Store updated image dimensions
+diff --git a/src/terminal/kitty/graphics_storage.zig b/src/terminal/kitty/graphics_storage.zig
+index a2db227..183b0f9 100644
+--- a/src/terminal/kitty/graphics_storage.zig
++++ b/src/terminal/kitty/graphics_storage.zig
+@@ -153,6 +153,7 @@ pub const ImageStorage = struct {
+
+     /// The set of placements for loaded images.
+     placements: PlacementMap = .{},
++    placement_limit: usize = std.math.maxInt(usize),
+
+     /// The chunked image or animation frame load that is in progress,
+     /// or null if there isn't one.
+@@ -347,8 +348,9 @@ pub const ImageStorage = struct {
+         // Special case disabling by quickly deleting all
+         if (limit == 0) {
+             const image_limits = self.image_limits;
++            const placement_limit = self.placement_limit;
+             self.deinit(alloc, s);
+-            self.* = .{ .image_limits = image_limits };
++            self.* = .{ .image_limits = image_limits, .placement_limit = placement_limit };
+             self.markMutated(io);
+         }
+
+@@ -535,6 +537,10 @@ pub const ImageStorage = struct {
+             },
+         };
+
++        // Preserve existing placements at capacity and allow explicit-ID updates.
++        if (self.placements.count() >= self.placement_limit and
++            !self.placements.contains(key)) return error.PlacementLimitReached;
++
+         const gop = try self.placements.getOrPut(alloc, key);
+         if (gop.found_existing) {
+             gop.value_ptr.deinit(s);
 diff --git a/src/terminal/sys.zig b/src/terminal/sys.zig
 index 3f6b501..f0fbbf8 100644
 --- a/src/terminal/sys.zig
@@ -115,10 +357,10 @@ index 3f6b501..f0fbbf8 100644
 
 diff --git a/src/terminal/c/web_compat.zig b/src/terminal/c/web_compat.zig
 new file mode 100644
-index 0000000..190d300
+index 0000000..8ede943
 --- /dev/null
 +++ b/src/terminal/c/web_compat.zig
-@@ -0,0 +1,846 @@
+@@ -0,0 +1,916 @@
 +//! Ghostty Web's packed-cell adapter for the libghostty-vt WASM build.
 +
 +const std = @import("std");
@@ -127,6 +369,8 @@ index 0000000..190d300
 +const RenderState = @import("../render.zig").RenderState;
 +const color = @import("../color.zig");
 +const modespkg = @import("../modes.zig");
++const size_report = @import("../size_report.zig");
++const build_options = @import("terminal_options");
 +const Style = @import("../style.zig").Style;
 +const alloc = @import("../../lib/allocator.zig").default(null);
 +
@@ -135,11 +379,19 @@ index 0000000..190d300
 +    terminal: *Terminal,
 +    render_state: RenderState = .empty,
 +    history_graphics: RenderState = .empty,
++    history_input: ?HistoryInput = null,
 +    graphics_iterator: ?RenderState.ImagePlacementIterator = null,
 +    cell_width: u32 = 0,
 +    cell_height: u32 = 0,
 +    response_buffer: std.ArrayList(u8) = .empty,
 +    last_screen_is_alternate: bool = false,
++};
++
++const HistoryInput = struct {
++    rows: usize,
++    storage_dirty: u64,
++    width_px: u32,
++    height_px: u32,
 +};
 +
 +/// C-compatible cell structure (16 bytes)
@@ -172,6 +424,8 @@ index 0000000..190d300
 +    bg_color: u32,
 +    cursor_color: u32,
 +    palette: [16]u32,
++    kitty_image_storage_limit: u32,
++    kitty_placement_limit: u32,
 +};
 +
 +// ============================================================================
@@ -213,6 +467,16 @@ index 0000000..190d300
 +            if (rgb != 0) t.colors.palette.set(@intCast(i), unpackColor(rgb));
 +        }
 +    }
++    if (comptime build_options.kitty_graphics) {
++        const image_limit = if (config_) |cfg| cfg.kitty_image_storage_limit else 64 * 1000 * 1000;
++        t.setKittyGraphicsSizeLimit(alloc, image_limit);
++        var limits: @import("../kitty/graphics_image.zig").LoadingImage.Limits = .direct;
++        limits.transfer_bytes = image_limit;
++        t.setKittyGraphicsLoadingLimits(limits);
++        // The alternate screen inherits these limits when it's created.
++        t.screens.active.kitty_images.placement_limit = if (config_) |cfg| cfg.kitty_placement_limit else 4096;
++        _ = terminal_c.set(handle, .size_cb, @ptrCast(&getSize));
++    }
 +    t.modes.set(.linefeed, false);
 +    t.modes.set(.grapheme_cluster, true);
 +
@@ -246,12 +510,39 @@ index 0000000..190d300
 +    _ = terminal_c.resize(wrapper.handle, c, r, wrapper.cell_width, wrapper.cell_height);
 +}
 +
++fn getSize(_: terminal_c.Terminal, ctx: ?*anyopaque, out: *size_report.Size) callconv(.c) bool {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ctx orelse return false));
++    if (wrapper.cell_width == 0 or wrapper.cell_height == 0) return false;
++    out.* = .{
++        .rows = wrapper.terminal.rows,
++        .columns = wrapper.terminal.cols,
++        .cell_width = wrapper.cell_width,
++        .cell_height = wrapper.cell_height,
++    };
++    return true;
++}
++
 +pub fn setCellSize(ptr: ?*anyopaque, width: u32, height: u32) callconv(.c) void {
 +    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return));
 +    if (width == wrapper.cell_width and height == wrapper.cell_height) return;
 +    wrapper.cell_width = width;
 +    wrapper.cell_height = height;
-+    _ = terminal_c.resize(wrapper.handle, wrapper.terminal.cols, wrapper.terminal.rows, width, height);
++    const t = wrapper.terminal;
++    // Font metrics/DPR only: changing pixel geometry must not end synchronized output.
++    t.width_px = @as(u32, t.cols) *| width;
++    t.height_px = @as(u32, t.rows) *| height;
++    if (t.modes.get(.in_band_size_reports)) {
++        var size: size_report.Size = undefined;
++        if (!getSize(wrapper.handle, wrapper, &size)) return;
++        var buf: [128]u8 = undefined;
++        var writer: std.Io.Writer = .fixed(&buf);
++        size_report.encode(&writer, .mode_2048, size) catch return;
++        queueResponse(wrapper.handle, wrapper, buf[0..writer.end].ptr, writer.end);
++    }
++}
++
++pub fn graphicsMaxDimension() callconv(.c) u32 {
++    return @import("../kitty/graphics_image.zig").max_dimension;
 +}
 +
 +pub fn graphicsStorage(ptr: ?*anyopaque) callconv(.c) ?*anyopaque {
@@ -270,13 +561,28 @@ index 0000000..190d300
 +        // Text scrollback is addressed separately by the JS renderer. Position
 +        // images against the same rows without leaving Ghostty's viewport there.
 +        const terminal = wrapper.terminal;
-+        const pages = &terminal.screens.active.pages;
-+        pages.scroll(.{ .delta_row = -@as(isize, @intCast(history_rows)) });
-+        defer pages.scroll(.active);
-+        wrapper.history_graphics.update(alloc, terminal) catch {
-+            wrapper.graphics_iterator = null;
-+            return 0;
++        const screen = terminal.screens.active;
++        const input: HistoryInput = .{
++            .rows = history_rows,
++            .storage_dirty = screen.kitty_images.dirty,
++            .width_px = terminal.width_px,
++            .height_px = terminal.height_px,
 +        };
++        if (wrapper.history_input == null or !std.meta.eql(wrapper.history_input.?, input)) {
++            // The two viewport moves also restart scrollback compression's idle timer.
++            // Only do them when content, viewport, or geometry actually changed.
++            const pages = &screen.pages;
++            pages.scroll(.{ .delta_row = -@as(isize, @intCast(history_rows)) });
++            defer pages.scroll(.active);
++            wrapper.history_input = null;
++            wrapper.history_graphics.update(alloc, terminal) catch {
++                // The snapshot may now be partial, and must rebuild on retry.
++                wrapper.history_graphics.rows = 0;
++                wrapper.graphics_iterator = null;
++                return 0;
++            };
++            wrapper.history_input = input;
++        }
 +        break :state &wrapper.history_graphics;
 +    };
 +    wrapper.graphics_iterator = state.imagePlacementIterator();
@@ -350,10 +656,16 @@ index 0000000..190d300
 +        wrapper.render_state = RenderState.empty;
 +    }
 +
-+    wrapper.render_state.update(alloc, wrapper.terminal) catch return .full;
-+    // The active snapshot consumes row dirtiness. The separate history
-+    // snapshot must rebuild overlapping rows, including placeholder cells.
-+    if (wrapper.render_state.dirty != .false) wrapper.history_graphics.rows = 0;
++    defer if (screen_switched or wrapper.render_state.dirty != .false) {
++        // The active snapshot consumes row dirtiness. Rebuild overlapping
++        // history rows, including placeholder cells, on the next history read.
++        wrapper.history_input = null;
++        wrapper.history_graphics.rows = 0;
++    };
++    wrapper.render_state.update(alloc, wrapper.terminal) catch {
++        wrapper.render_state.dirty = .full;
++        return .full;
++    };
 +
 +    // If screen switched, always return full dirty to force complete redraw
 +    if (screen_switched) {
@@ -944,7 +1256,7 @@ index 0000000..190d300
 +comptime {
 +    if (@sizeOf(GhosttyCell) != 16 or @offsetOf(GhosttyCell, "grapheme_len") != 14)
 +        @compileError("Ghostty Web's packed cell ABI changed");
-+    if (@sizeOf(GhosttyTerminalConfig) != 80)
++    if (@sizeOf(GhosttyTerminalConfig) != 88)
 +        @compileError("Ghostty Web's configuration ABI changed");
 +}
 +

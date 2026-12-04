@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { deflateSync } from 'node:zlib';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import { CanvasRenderer } from './renderer';
+import { Terminal } from './terminal';
 
 const PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z/D/PwAG/gL+DHWJ3gAAAABJRU5ErkJggg==';
@@ -131,6 +133,218 @@ describe('Kitty graphics', () => {
     }
   });
 
+  test('renders scrollback placements against the same floored viewport as text', () => {
+    const draw = spyOn(ctx, 'drawImage');
+    try {
+      term.write('old ' + place(71) + '\x1b[4;1H\r\n');
+      renderer.render(term, true, 0, term);
+      expect(draw).not.toHaveBeenCalled();
+      renderer.render(term, true, 1.75, term);
+      const { width, height } = renderer.getMetrics();
+      expect(draw.mock.calls[0]?.slice(5)).toEqual([4 * width, 0, width, height]);
+      const list = term.graphics.getPlacements(1);
+      renderer.render(term, false, 1.75, term);
+      expect(term.graphics.getPlacements(1)).toBe(list);
+      expect(draw.mock.calls[1]?.slice(5)).toEqual([4 * width, 0, width, height]);
+      term.write('\r\n');
+      renderer.render(term, true, 1.75, term);
+      expect(draw).toHaveBeenCalledTimes(2);
+      renderer.render(term, true, 2, term);
+      expect(draw.mock.calls[2]?.slice(5)).toEqual([4 * width, 0, width, height]);
+    } finally {
+      draw.mockRestore();
+    }
+  });
+
+  test('hover scanning and text read the same rows at a fractional scroll position', () => {
+    term.write('\x1b[4;1H\r\n\x1b[1;1H\x1b]8;;https://example.test\x1b\\X\x1b]8;;\x1b\\');
+    const linkId = term.getLine(0)?.[0].hyperlink_id ?? 0;
+    expect(linkId).toBeGreaterThan(0);
+    const line = spyOn(term, 'getLine');
+    const history = spyOn(term, 'getScrollbackLine');
+    try {
+      renderer.setHoveredHyperlinkId(linkId);
+      renderer.render(term, true, 1.5, term);
+      expect(history.mock.calls).toEqual([[0], [0]]);
+      expect(line.mock.calls).toEqual([[0], [1], [2], [0], [1], [2]]);
+    } finally {
+      history.mockRestore();
+      line.mockRestore();
+    }
+  });
+
+  test('reflows a pinned image with wrapped text when columns shrink', () => {
+    const draw = spyOn(ctx, 'drawImage');
+    try {
+      term.write('123456' + place(72) + '7');
+      renderer.render(term, true);
+      const { width, height } = renderer.getMetrics();
+      expect(draw.mock.calls[0]?.slice(5)).toEqual([6 * width, 0, width, height]);
+      term.resize(4, 4);
+      renderer.render(term, true, 1, term);
+      expect(draw.mock.calls[1]?.slice(5)).toEqual([2 * width, height, width, height]);
+    } finally {
+      draw.mockRestore();
+    }
+  });
+
+  test('isolates alternate screen images and clears both screens on RIS', () => {
+    const draw = spyOn(ctx, 'drawImage');
+    try {
+      term.write(place(73));
+      renderer.render(term, true);
+      const primary = term.graphics.getPlacements(0)[0];
+      const bitmap = draw.mock.calls[0][0] as HTMLCanvasElement;
+      term.write('\x1b[?1049h');
+      renderer.render(term);
+      expect(bitmap.width).toBe(0);
+      expect(term.graphics.getPlacements(0)).toHaveLength(0);
+      term.write(place(73));
+      renderer.render(term);
+      expect(term.graphics.getPlacements(0)[0]?.generation).not.toBe(primary.generation);
+      term.write('\x1b[?1049l');
+      renderer.render(term);
+      expect(term.graphics.getPlacements(0)[0]?.generation).toBe(primary.generation);
+      term.write('\x1b[?1049h\x1bc');
+      renderer.render(term);
+      expect(term.graphics.getPlacements(0)).toHaveLength(0);
+      expect(term.graphics.getPixels(73)).toBeUndefined();
+      expect(draw).toHaveBeenCalledTimes(3);
+    } finally {
+      draw.mockRestore();
+    }
+  });
+
+  test('uses device pixel geometry for placement offsets and native image size at DPR 2', () => {
+    const canvas = document.createElement('canvas');
+    const hiDpiCtx = canvas.getContext('2d')!;
+    const getContext = spyOn(canvas, 'getContext').mockReturnValue(hiDpiCtx);
+    const draw = spyOn(hiDpiCtx, 'drawImage');
+    const prepare = spyOn(term.graphics, 'prepare');
+    const hiDpi = new CanvasRenderer(canvas, { devicePixelRatio: 2 });
+    try {
+      const { width, height } = hiDpi.getMetrics();
+      term.write('\x1b[2;2H' + apc('a=T,f=32,s=1,v=1,i=74,C=1,X=2,Y=4', RGBA));
+      hiDpi.render(term, true);
+      expect(prepare).toHaveBeenLastCalledWith(width * 2, height * 2);
+      expect(canvas.width).toBe(term.cols * width * 2);
+      expect(draw.mock.calls[0]?.slice(1)).toEqual([0, 0, 1, 1, width + 1, height + 2, 0.5, 0.5]);
+    } finally {
+      hiDpi.dispose();
+      prepare.mockRestore();
+      draw.mockRestore();
+      getContext.mockRestore();
+    }
+  });
+
+  test('keeps rendering after bitmap allocation fails and retries only a new generation', () => {
+    const getContext = HTMLCanvasElement.prototype.getContext;
+    let allocations = 0;
+    const contexts = spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function (
+      this: HTMLCanvasElement,
+      ...args: Parameters<typeof getContext>
+    ) {
+      const context = getContext.apply(this, args) as CanvasRenderingContext2D | null;
+      if (context) {
+        context.createImageData = () => {
+          allocations++;
+          throw new RangeError('bitmap allocation failed');
+        };
+      }
+      return context;
+    });
+    const text = spyOn(ctx, 'fillText');
+    try {
+      term.write(place(75) + 'X');
+      renderer.render(term, true);
+      renderer.render(term, true);
+      expect(allocations).toBe(1);
+      expect(text.mock.calls.some(([glyph]) => glyph === 'X')).toBe(true);
+      term.write('\x1b[?1049h');
+      renderer.render(term, true);
+      term.write('\x1b[?1049l\x1b[4;1H\r\n');
+      renderer.render(term, true, 0, term);
+      renderer.render(term, true, 1, term);
+      expect(allocations).toBe(1);
+      term.write(place(75));
+      renderer.render(term, true);
+      expect(allocations).toBe(2);
+    } finally {
+      text.mockRestore();
+      contexts.mockRestore();
+    }
+  });
+
+  test('rejects dimensions above Ghostty’s maximum before allocating a bitmap', () => {
+    const max = term.graphics.getMaxDimension();
+    expect(max).toBeGreaterThan(0);
+    term.write(apc(`a=T,f=32,s=${max + 1},v=1,i=76,C=1`, RGBA));
+    expect(term.readResponse()).toContain('EINVAL: dimensions too large');
+
+    const read = spyOn(term.graphics, 'getPixels').mockReturnValue({
+      width: 1,
+      height: max + 1,
+      format: 1,
+      bytes: new Uint8Array(4),
+    });
+    const contexts = spyOn(HTMLCanvasElement.prototype, 'getContext');
+    try {
+      term.write(place(77));
+      renderer.render(term, true);
+      renderer.render(term, true);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(contexts).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+      contexts.mockRestore();
+    }
+  });
+
+  test.each(['null context', 'bad pixel copy'])('caches a bitmap failure: %s', (failure) => {
+    const read = spyOn(term.graphics, 'getPixels');
+    const contexts = spyOn(HTMLCanvasElement.prototype, 'getContext');
+    if (failure === 'null context') contexts.mockReturnValue(null);
+    else read.mockReturnValue({ width: 1, height: 1, format: 1, bytes: new Uint8Array(3) });
+    try {
+      term.write(place(78));
+      renderer.render(term, true);
+      renderer.render(term, true);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(contexts).toHaveBeenCalledTimes(1);
+    } finally {
+      read.mockRestore();
+      contexts.mockRestore();
+    }
+  });
+
+  test('keeps the text-only render path and does no image work beyond probing storage', () => {
+    // WASM exports are immutable; copy them before spying on the calls.
+    const exportsKey = 'wasm';
+    const wasm = { ...term.graphics[exportsKey] };
+    const storage = spyOn(wasm, 'ghostty_web_graphics_storage');
+    const begin = spyOn(wasm, 'ghostty_web_graphics_begin');
+    const tick = spyOn(wasm, 'ghostty_kitty_graphics_animation_tick');
+    const size = spyOn(wasm, 'ghostty_web_terminal_set_cell_size');
+    const allocate = spyOn(wasm, 'ghostty_wasm_alloc_u8_array');
+    term.graphics[exportsKey] = wasm;
+    const line = spyOn(term, 'getLine');
+    const draw = spyOn(ctx, 'drawImage');
+    try {
+      term.write('Text');
+      renderer.render(term, true);
+      expect(line.mock.calls).toEqual([[0], [1], [2], [3]]);
+      renderer.render(term);
+      expect(line.mock.calls).toEqual([[0], [1], [2], [3]]);
+      expect(storage).toHaveBeenCalledTimes(2);
+      for (const operation of [begin, tick, size, allocate, draw]) {
+        expect(operation).not.toHaveBeenCalled();
+      }
+    } finally {
+      line.mockRestore();
+      draw.mockRestore();
+    }
+  });
+
   test('composites images in z order around text, reuses pixels and releases deleted bitmaps', () => {
     const events: string[] = [];
     const draw = spyOn(ctx, 'drawImage').mockImplementation((_source, ...args) => {
@@ -160,6 +374,105 @@ describe('Kitty graphics', () => {
       read.mockRestore();
       text.mockRestore();
       draw.mockRestore();
+    }
+  });
+});
+
+describe('Kitty graphics terminal configuration', () => {
+  test('bounds stored images, a chunked transmission, and decompression output', async () => {
+    const terminal = new Terminal({ ghostty: await Ghostty.load(), kittyImageStorageLimit: 16 });
+    const responses: string[] = [];
+    terminal.onData((data) => responses.push(data));
+    try {
+      terminal.open(document.createElement('div'));
+      const term = terminal.wasmTerm!;
+      const chunk = Buffer.alloc(9).toString('base64');
+      terminal.write(apc('a=t,f=32,s=5,v=1,i=81,m=1', chunk));
+      expect(responses).toHaveLength(0);
+      terminal.write(apc('m=1', chunk));
+      expect(responses.pop()).toContain('i=81;EINVAL');
+      // A bad continuation must release the in-progress load and not swallow the next command.
+      terminal.write(apc('a=q,i=82,f=32,s=1,v=1', RGBA));
+      expect(responses.pop()).toBe('\x1b_Gi=82;OK\x1b\\');
+
+      const compressed = deflateSync(Buffer.alloc(256));
+      expect(compressed.length).toBeLessThanOrEqual(16);
+      terminal.write(apc('a=T,i=83,f=32,s=64,v=1,o=z', compressed.toString('base64')));
+      expect(responses.pop()).toContain('i=83;EINVAL: decompression failed');
+
+      for (const id of [84, 85]) {
+        terminal.write(
+          apc(`a=T,i=${id},f=32,s=3,v=1,C=1`, Buffer.alloc(12, 255).toString('base64'))
+        );
+        expect(responses.pop()).toBe(`\x1b_Gi=${id};OK\x1b\\`);
+      }
+      term.graphics.prepare(8, 17);
+      expect(term.graphics.getPixels(84)).toBeUndefined();
+      expect(term.graphics.getPixels(85)?.bytes.length).toBe(12);
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  test('enforces a per-screen placement cap while allowing replacement and reuse', async () => {
+    const terminal = new Terminal({
+      ghostty: await Ghostty.load(),
+      kittyPlacementLimit: 1,
+      kittyImageStorageLimit: 8,
+    });
+    const responses: string[] = [];
+    terminal.onData((data) => responses.push(data));
+    try {
+      terminal.open(document.createElement('div'));
+      const term = terminal.wasmTerm!;
+      terminal.write(apc('a=t,i=91,f=32,s=1,v=1', RGBA));
+      terminal.write(apc('a=p,i=91,p=1,c=1,r=1,C=1'));
+      terminal.write('\x1b[2;2H' + apc('a=p,i=91,p=1,c=1,r=1,C=1'));
+      expect(responses.pop()).toBe('\x1b_Gi=91,p=1;OK\x1b\\');
+      terminal.write(apc('a=p,i=91,p=2,c=1,r=1,C=1'));
+      expect(responses.pop()).toBe('\x1b_Gi=91,p=2;ENOSPC: placement storage full\x1b\\');
+      term.graphics.prepare(8, 17);
+      term.update();
+      expect(term.graphics.getPlacements(0)).toMatchObject([{ id: 91, col: 1, row: 1 }]);
+
+      terminal.write('\x1b[?1049h' + place(92));
+      expect(responses.pop()).toBe('\x1b_Gi=92;OK\x1b\\');
+      terminal.write(apc('a=p,i=92,p=2,c=1,r=1,C=1'));
+      expect(responses.pop()).toContain('ENOSPC');
+      terminal.write(apc('a=q,i=93,f=32,s=3,v=1', Buffer.alloc(12).toString('base64')));
+      expect(responses.pop()).toContain('i=93;EINVAL');
+
+      terminal.write('\x1b[?1049l' + apc('a=d,d=i,i=91,p=1'));
+      terminal.write(apc('a=p,i=91,p=2,c=1,r=1,C=1'));
+      expect(responses.pop()).toBe('\x1b_Gi=91,p=2;OK\x1b\\');
+      terminal.write('\x1bc' + place(94) + apc('a=p,i=94,p=1,c=1,r=1,C=1'));
+      expect(responses.pop()).toContain('ENOSPC');
+    } finally {
+      terminal.dispose();
+    }
+  });
+
+  test('preserves synchronized output on font changes and emits size reports immediately', async () => {
+    const terminal = new Terminal({ cols: 8, rows: 4, ghostty: await Ghostty.load() });
+    const responses: string[] = [];
+    terminal.onData((data) => responses.push(data));
+    try {
+      terminal.open(document.createElement('div'));
+      terminal.write('\x1b[?2048h\x1b[?2026h');
+      expect(responses).toEqual(['\x1b[48;4;8;68;64t']);
+      expect(terminal.getMode(2026)).toBe(true);
+      terminal.options.fontSize = 19;
+      expect(terminal.getMode(2026)).toBe(true);
+      expect(responses).toEqual(['\x1b[48;4;8;68;64t', '\x1b[48;4;8;84;64t']);
+      terminal.resize(10, 5);
+      expect(terminal.getMode(2026)).toBe(false);
+      expect(responses).toEqual([
+        '\x1b[48;4;8;68;64t',
+        '\x1b[48;4;8;84;64t',
+        '\x1b[48;5;10;105;80t',
+      ]);
+    } finally {
+      terminal.dispose();
     }
   });
 });

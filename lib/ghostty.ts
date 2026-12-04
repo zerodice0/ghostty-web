@@ -10,6 +10,8 @@ import { GraphicsReader } from './kitty-graphics';
 import {
   CellFlags,
   type Cursor,
+  DEFAULT_KITTY_IMAGE_STORAGE_LIMIT,
+  DEFAULT_KITTY_PLACEMENT_LIMIT,
   DirtyState,
   GHOSTTY_CONFIG_SIZE,
   type GhosttyCell,
@@ -282,6 +284,13 @@ export class GhosttyTerminal {
     this._rows = rows;
 
     if (config) {
+      const imageLimit = config.kittyImageStorageLimit ?? DEFAULT_KITTY_IMAGE_STORAGE_LIMIT;
+      const placementLimit = config.kittyPlacementLimit ?? DEFAULT_KITTY_PLACEMENT_LIMIT;
+      for (const limit of [imageLimit, placementLimit]) {
+        if (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff) {
+          throw new RangeError('Kitty graphics limits must be unsigned 32-bit integers');
+        }
+      }
       // Allocate config struct in WASM memory
       const configPtr = this.exports.ghostty_wasm_alloc_u8_array(GHOSTTY_CONFIG_SIZE);
       if (configPtr === 0) {
@@ -315,6 +324,8 @@ export class GhosttyTerminal {
           offset += 4;
         }
 
+        view.setUint32(offset, imageLimit, true);
+        view.setUint32(offset + 4, placementLimit, true);
         this.handle = this.exports.ghostty_web_terminal_new_with_config(cols, rows, configPtr);
       } finally {
         // Free the config memory

@@ -545,14 +545,15 @@ export interface GhosttyTerminalConfig {
   bgColor?: number;
   cursorColor?: number;
   palette?: number[];
+  kittyImageStorageLimit?: number;
+  kittyPlacementLimit?: number;
 }
 
-/**
- * Size of GhosttyTerminalConfig struct in WASM memory (bytes).
- * Layout: scrollback_limit(u32) + fg_color(u32) + bg_color(u32) + cursor_color(u32) + palette[16](u32*16)
- * Total: 4 + 4 + 4 + 4 + 64 = 80 bytes
- */
-export const GHOSTTY_CONFIG_SIZE = 80;
+export const DEFAULT_KITTY_IMAGE_STORAGE_LIMIT = 64_000_000;
+export const DEFAULT_KITTY_PLACEMENT_LIMIT = 4096;
+
+/** Size of the WASM config: 4 u32 fields, 16 palette u32s, 2 Kitty limit u32s. */
+export const GHOSTTY_CONFIG_SIZE = 88;
 
 /**
  * Opaque terminal pointer (WASM memory address)
