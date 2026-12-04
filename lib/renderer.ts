@@ -11,6 +11,7 @@
  */
 
 import type { ITheme } from './interfaces';
+import { type GraphicsPlacement, type GraphicsReader, copyGraphicsPixels } from './kitty-graphics';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
 import { CellFlags } from './types';
@@ -24,6 +25,7 @@ export interface IRenderable {
   /** Returns true if a full redraw is needed (e.g., screen change) */
   needsFullRedraw?(): boolean;
   clearDirty(): void;
+  graphics?: Pick<GraphicsReader, 'prepare' | 'getPlacements' | 'getPixels'>;
   /**
    * Get the full grapheme string for a cell at (row, col).
    * For cells with grapheme_len > 0, this returns all codepoints combined.
@@ -107,6 +109,11 @@ export class CanvasRenderer {
   private cursorVisible: boolean = true;
   private cursorBlinkInterval?: number;
   private lastCursorPosition: { x: number; y: number } = { x: 0, y: 0 };
+  private lastCursorDrawn = false;
+  private lastGraphicScrollbarOpacity = 0;
+  private graphicPlacements?: readonly GraphicsPlacement[];
+  private previousGraphics?: IRenderable['graphics'];
+  private graphicBitmaps = new Map<bigint, HTMLCanvasElement>();
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -274,11 +281,26 @@ export class CanvasRenderer {
     // Store buffer reference for grapheme lookups in renderCell
     this.currentBuffer = buffer;
 
-    // getCursor() calls update() internally to ensure fresh state.
-    // Multiple update() calls are safe - dirty state persists until clearDirty().
+    buffer.graphics?.prepare(this.metrics.width, this.metrics.height);
+    // getCursor() refreshes the native render state, including image placements.
     const cursor = buffer.getCursor();
     const dims = buffer.getDimensions();
     const scrollbackLength = scrollbackProvider ? scrollbackProvider.getScrollbackLength() : 0;
+    const historyRows = Math.min(scrollbackLength, Math.floor(viewportY));
+    const images = buffer.graphics?.getPlacements(historyRows);
+    const hasImages = Boolean(images?.length);
+    if (this.previousGraphics !== buffer.graphics) {
+      this.pruneGraphicBitmaps();
+      this.previousGraphics = buffer.graphics;
+    }
+    if (hasImages && scrollbarOpacity !== this.lastGraphicScrollbarOpacity) forceAll = true;
+    this.lastGraphicScrollbarOpacity = scrollbarOpacity;
+    const removedImages = !hasImages && Boolean(this.graphicPlacements?.length);
+    if (images !== this.graphicPlacements) {
+      if (hasImages || this.graphicPlacements?.length) forceAll = true;
+      this.graphicPlacements = images;
+      this.pruneGraphicBitmaps(images);
+    }
 
     // Check if buffer needs full redraw (e.g., screen change between normal/alternate)
     if (buffer.needsFullRedraw?.()) {
@@ -304,7 +326,9 @@ export class CanvasRenderer {
     // Check if cursor position changed or if blinking (need to redraw cursor line)
     const cursorMoved =
       cursor.x !== this.lastCursorPosition.x || cursor.y !== this.lastCursorPosition.y;
-    if (cursorMoved || this.cursorBlink) {
+    const drawCursor = viewportY === 0 && cursor.visible && this.cursorVisible;
+    if (hasImages && (cursorMoved || drawCursor !== this.lastCursorDrawn)) forceAll = true;
+    if (!hasImages && (cursorMoved || this.cursorBlink)) {
       // Mark cursor lines as needing redraw
       if (!forceAll && !buffer.isRowDirty(cursor.y)) {
         // Need to redraw cursor line
@@ -418,9 +442,6 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Track if anything was actually rendered
-    let anyLinesRendered = false;
-
     // Determine which rows need rendering.
     // We also include adjacent rows (above and below) for each dirty row to handle
     // glyph overflow - tall glyphs like Devanagari vowel signs can extend into
@@ -441,40 +462,32 @@ export class CanvasRenderer {
       }
     }
 
-    // Render each line
-    for (let y = 0; y < dims.rows; y++) {
-      if (!rowsToRender.has(y)) {
-        continue;
+    const getLine = (y: number): GhosttyCell[] | null =>
+      y < historyRows && scrollbackProvider
+        ? scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y)
+        : buffer.getLine(y - historyRows);
+
+    if (removedImages || (hasImages && rowsToRender.size)) {
+      this.ctx.clearRect(0, 0, dims.cols * this.metrics.width, dims.rows * this.metrics.height);
+    }
+    if (images?.length && buffer.graphics) {
+      if (rowsToRender.size) {
+        // Clear and composite the full viewport when an image overlaps a dirty
+        // row. Redrawing only part of a translucent image would double its alpha.
+        const lines = Array.from({ length: dims.rows }, (_, y) => getLine(y));
+        for (let y = 0; y < dims.rows; y++) this.clearLine(y, dims.cols);
+        const belowBackground = -1073741824; // Kitty's extra background layer.
+        this.drawGraphics(images, buffer.graphics, (z) => z < belowBackground);
+        lines.forEach((line, y) => line && this.renderLineBackgrounds(line, y));
+        this.drawGraphics(images, buffer.graphics, (z) => z >= belowBackground && z < 0);
+        lines.forEach((line, y) => line && this.renderLineText(line, y));
+        this.drawGraphics(images, buffer.graphics, (z) => z >= 0);
       }
-
-      anyLinesRendered = true;
-
-      // Fetch line from scrollback or visible screen
-      let line: GhosttyCell[] | null = null;
-      if (viewportY > 0) {
-        // Scrolled up - need to fetch from scrollback + visible screen
-        // When scrolled up N lines, we want to show:
-        // - Scrollback lines (from the end) + visible screen lines
-
-        // Check if this row should come from scrollback or visible screen
-        if (y < viewportY && scrollbackProvider) {
-          // This row is from scrollback (upper part of viewport)
-          // Get from end of scrollback buffer
-          // Floor viewportY for array access (handles fractional values during smooth scroll)
-          const scrollbackOffset = scrollbackLength - Math.floor(viewportY) + y;
-          line = scrollbackProvider.getScrollbackLine(scrollbackOffset);
-        } else {
-          // This row is from visible screen (lower part of viewport)
-          const screenRow = viewportY > 0 ? y - Math.floor(viewportY) : y;
-          line = buffer.getLine(screenRow);
-        }
-      } else {
-        // At bottom - fetch from visible screen
-        line = buffer.getLine(y);
-      }
-
-      if (line) {
-        this.renderLine(line, y, dims.cols);
+    } else {
+      for (let y = 0; y < dims.rows; y++) {
+        if (!rowsToRender.has(y)) continue;
+        const line = getLine(y);
+        if (line) this.renderLine(line, y, dims.cols);
       }
     }
 
@@ -484,12 +497,13 @@ export class CanvasRenderer {
     // Link underlines are drawn during cell rendering (see renderCell)
 
     // Render cursor (only if we're at the bottom, not scrolled)
-    if (viewportY === 0 && cursor.visible && this.cursorVisible) {
+    if (drawCursor && (!hasImages || rowsToRender.size)) {
       this.renderCursor(cursor.x, cursor.y);
     }
+    this.lastCursorDrawn = drawCursor;
 
     // Render scrollbar if scrolled or scrollback exists (with opacity for fade effect)
-    if (scrollbackProvider && scrollbarOpacity > 0) {
+    if (scrollbackProvider && scrollbarOpacity > 0 && (!hasImages || rowsToRender.size)) {
       this.renderScrollbar(viewportY, scrollbackLength, dims.rows, scrollbarOpacity);
     }
 
@@ -500,6 +514,52 @@ export class CanvasRenderer {
     // This is critical - if we don't clear after a full redraw, the dirty
     // state persists and the next frame might not detect new changes properly.
     buffer.clearDirty();
+  }
+
+  private pruneGraphicBitmaps(placements?: readonly GraphicsPlacement[]): void {
+    if (!this.graphicBitmaps.size) return;
+    const active = new Set(placements?.map((p) => p.generation));
+    for (const [generation, bitmap] of this.graphicBitmaps) {
+      if (active.has(generation)) continue;
+      bitmap.width = bitmap.height = 0;
+      this.graphicBitmaps.delete(generation);
+    }
+  }
+
+  private drawGraphics(
+    placements: readonly GraphicsPlacement[],
+    graphics: Pick<GraphicsReader, 'getPixels'>,
+    inLayer: (z: number) => boolean
+  ): void {
+    for (const p of placements) {
+      if (!inLayer(p.z) || !p.width || !p.height || !p.sourceWidth || !p.sourceHeight) continue;
+      let bitmap = this.graphicBitmaps.get(p.generation);
+      if (!bitmap) {
+        const image = graphics.getPixels(p.id);
+        if (!image) continue;
+        const canvas = this.canvas.ownerDocument.createElement('canvas');
+        canvas.width = image.width;
+        canvas.height = image.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
+        const pixels = ctx.createImageData(image.width, image.height);
+        if (!copyGraphicsPixels(image, pixels.data)) continue;
+        ctx.putImageData(pixels, 0, 0);
+        this.graphicBitmaps.set(p.generation, canvas);
+        bitmap = canvas;
+      }
+      this.ctx.drawImage(
+        bitmap,
+        p.sourceX,
+        p.sourceY,
+        p.sourceWidth,
+        p.sourceHeight,
+        p.col * this.metrics.width + p.offsetX,
+        p.row * this.metrics.height + p.offsetY,
+        p.width,
+        p.height
+      );
+    }
   }
 
   /**
@@ -514,6 +574,12 @@ export class CanvasRenderer {
    * cover any left-extending portions of graphemes from cell N-1.
    */
   private renderLine(line: GhosttyCell[], y: number, cols: number): void {
+    this.clearLine(y, cols);
+    this.renderLineBackgrounds(line, y);
+    this.renderLineText(line, y);
+  }
+
+  private clearLine(y: number, cols: number): void {
     const lineY = y * this.metrics.height;
     const lineWidth = cols * this.metrics.width;
 
@@ -525,7 +591,9 @@ export class CanvasRenderer {
     this.ctx.clearRect(0, lineY, lineWidth, this.metrics.height);
     this.ctx.fillStyle = this.theme.background;
     this.ctx.fillRect(0, lineY, lineWidth, this.metrics.height);
+  }
 
+  private renderLineBackgrounds(line: GhosttyCell[], y: number): void {
     // PASS 1: Draw all cell backgrounds first
     // This ensures all backgrounds are painted before any text, allowing text
     // to "bleed" across cell boundaries without being covered by adjacent backgrounds
@@ -534,7 +602,9 @@ export class CanvasRenderer {
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
       this.renderCellBackground(cell, x, y);
     }
+  }
 
+  private renderLineText(line: GhosttyCell[], y: number): void {
     // PASS 2: Draw all cell text and decorations
     // Now text can safely extend beyond cell boundaries (for complex scripts)
     for (let x = 0; x < line.length; x++) {
@@ -593,6 +663,9 @@ export class CanvasRenderer {
     const cellX = x * this.metrics.width;
     const cellY = y * this.metrics.height;
     const cellWidth = this.metrics.width * cell.width;
+
+    // Kitty's virtual placement marker is drawn via its image, not as a glyph.
+    if (cell.codepoint === 0x10eeee) return;
 
     // Skip rendering if invisible
     if (cell.flags & CellFlags.INVISIBLE) {
@@ -996,6 +1069,7 @@ export class CanvasRenderer {
    * Cleanup resources
    */
   public dispose(): void {
+    this.pruneGraphicBitmaps();
     this.stopCursorBlink();
   }
 }

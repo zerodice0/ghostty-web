@@ -21,7 +21,7 @@ git -C ghostty apply "$patch"
 trap 'git -C ghostty apply -R "$patch"' EXIT
 
 echo "⚙️  Building WASM..."
-(cd ghostty && zig build -Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall)
+(cd ghostty && zig build -Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall -Dvt-features=+kitty_graphics)
 cp ghostty/zig-out/bin/ghostty-vt.wasm ./
 
 echo "✅ Built ghostty-vt.wasm ($(wc -c < ghostty-vt.wasm) bytes)"

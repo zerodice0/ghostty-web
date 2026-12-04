@@ -85,10 +85,10 @@ HTMLCanvasElement.prototype.getContext = function (contextType: string, options?
         height: 0,
       }),
       putImageData: () => {},
-      createImageData: () => ({
-        data: new Uint8ClampedArray(0),
-        width: 0,
-        height: 0,
+      createImageData: (width: number, height: number) => ({
+        data: new Uint8ClampedArray(width * height * 4),
+        width,
+        height,
       }),
     } as any;
   }

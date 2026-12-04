@@ -6,6 +6,7 @@
  * snapshot of all render data in a single update call.
  */
 
+import { GraphicsReader } from './kitty-graphics';
 import {
   CellFlags,
   type Cursor,
@@ -324,6 +325,7 @@ export class GhosttyTerminal {
     }
 
     if (!this.handle) throw new Error('Failed to create terminal');
+    this.graphics = new GraphicsReader(this.exports, this.memory, this.handle);
 
     this.initCellPool();
   }
@@ -356,7 +358,10 @@ export class GhosttyTerminal {
     this.initCellPool();
   }
 
+  readonly graphics: GraphicsReader;
+
   free(): void {
+    this.graphics.dispose();
     if (this.viewportBufferPtr) {
       this.exports.ghostty_wasm_free_u8_array(this.viewportBufferPtr, this.viewportBufferSize);
       this.viewportBufferPtr = 0;

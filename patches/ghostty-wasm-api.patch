@@ -1,8 +1,8 @@
 diff --git a/src/lib_vt.zig b/src/lib_vt.zig
-index 0625208..97c5468 100644
+index 0625208..eb56279 100644
 --- a/src/lib_vt.zig
 +++ b/src/lib_vt.zig
-@@ -434,6 +434,45 @@ comptime {
+@@ -434,6 +434,51 @@ comptime {
          // On Wasm we need to export our allocator convenience functions.
          if (builtin.target.cpu.arch.isWasm()) {
              const alloc = @import("lib/allocator/wasm.zig");
@@ -12,6 +12,12 @@ index 0625208..97c5468 100644
 +            @export(&web.newWithConfig, .{ .name = "ghostty_web_terminal_new_with_config" });
 +            @export(&web.free, .{ .name = "ghostty_web_terminal_free" });
 +            @export(&web.resize, .{ .name = "ghostty_web_terminal_resize" });
++            if (features.kitty_graphics) {
++                @export(&web.setCellSize, .{ .name = "ghostty_web_terminal_set_cell_size" });
++                @export(&web.graphicsStorage, .{ .name = "ghostty_web_graphics_storage" });
++                @export(&web.graphicsBegin, .{ .name = "ghostty_web_graphics_begin" });
++                @export(&web.graphicsNext, .{ .name = "ghostty_web_graphics_next" });
++            }
 +            @export(&web.write, .{ .name = "ghostty_web_terminal_write" });
 +            @export(&web.renderStateUpdate, .{ .name = "ghostty_web_render_state_update" });
 +            @export(&web.renderStateGetCols, .{ .name = "ghostty_web_render_state_get_cols" });
@@ -48,12 +54,71 @@ index 0625208..97c5468 100644
              @export(&alloc.allocBytes, .{ .name = "ghostty_wasm_alloc" });
              @export(&alloc.freeBytes, .{ .name = "ghostty_wasm_free" });
              @export(&alloc.allocOpaque, .{ .name = "ghostty_wasm_alloc_opaque" });
+diff --git a/src/terminal/build_options.zig b/src/terminal/build_options.zig
+index 628ecbd..58a014a 100644
+--- a/src/terminal/build_options.zig
++++ b/src/terminal/build_options.zig
+@@ -266,13 +266,10 @@ pub const Options = struct {
+         }
+     };
+
+-    /// Whether the Kitty graphics feature is effectively enabled for
+-    /// the given target. Kitty graphics requires the ability to get
+-    /// timestamps and there is no way to do that on freestanding
+-    /// targets, so it is always disabled there regardless of the
+-    /// feature setting.
++    /// The browser adapter supplies monotonic animation time and only
++    /// accepts direct image data. Other freestanding targets stay disabled.
+     pub fn kittyGraphics(self: Options, target: std.Target) bool {
+-        if (target.os.tag == .freestanding) return false;
++        if (target.os.tag == .freestanding and target.cpu.arch != .wasm32) return false;
+         return self.features.kitty_graphics;
+     }
+
+diff --git a/src/terminal/kitty/graphics_image.zig b/src/terminal/kitty/graphics_image.zig
+index d0e3252..e1c8c88 100644
+--- a/src/terminal/kitty/graphics_image.zig
++++ b/src/terminal/kitty/graphics_image.zig
+@@ -152,6 +152,10 @@ pub const LoadingImage = struct {
+             return result;
+         }
+
++        // Browser WASM has no access to the sender's filesystem or shared
++        // memory. Compile out those paths and report UnsupportedMedium.
++        if (comptime builtin.target.os.tag == .freestanding) return error.UnsupportedMedium;
++
+         // Verify our capabilities and limits allow this.
+         {
+             // Special case if we don't support decoding PNGs and the format
+diff --git a/src/terminal/sys.zig b/src/terminal/sys.zig
+index 3f6b501..f0fbbf8 100644
+--- a/src/terminal/sys.zig
++++ b/src/terminal/sys.zig
+@@ -9,6 +9,7 @@
+ //! swap out implementations as needed at startup to provide their own
+ //! implementations.
+ const std = @import("std");
++const builtin = @import("builtin");
+ const Allocator = std.mem.Allocator;
+ const build_options = @import("terminal_options");
+
+@@ -16,7 +17,9 @@ const build_options = @import("terminal_options");
+ /// and the exact semantics are up to callers. For example, the Kitty Graphics
+ /// Protocol will work but cannot accept PNG images.
+ pub var decode_png: ?DecodePngFn = png: {
+-    if (build_options.artifact == .lib) break :png null;
++    // The browser cannot provide a synchronous native PNG callback; link Wuffs.
++    const browser = builtin.target.cpu.arch == .wasm32 and builtin.target.os.tag == .freestanding;
++    if (build_options.artifact == .lib and !(browser and build_options.kitty_graphics)) break :png null;
+     break :png &decodePngWuffs;
+ };
+
 diff --git a/src/terminal/c/web_compat.zig b/src/terminal/c/web_compat.zig
 new file mode 100644
-index 0000000..bb89214
+index 0000000..190d300
 --- /dev/null
 +++ b/src/terminal/c/web_compat.zig
-@@ -0,0 +1,760 @@
+@@ -0,0 +1,846 @@
 +//! Ghostty Web's packed-cell adapter for the libghostty-vt WASM build.
 +
 +const std = @import("std");
@@ -69,6 +134,10 @@ index 0000000..bb89214
 +    handle: terminal_c.Terminal,
 +    terminal: *Terminal,
 +    render_state: RenderState = .empty,
++    history_graphics: RenderState = .empty,
++    graphics_iterator: ?RenderState.ImagePlacementIterator = null,
++    cell_width: u32 = 0,
++    cell_height: u32 = 0,
 +    response_buffer: std.ArrayList(u8) = .empty,
 +    last_screen_is_alternate: bool = false,
 +};
@@ -166,6 +235,7 @@ index 0000000..bb89214
 +    terminal_c.free(wrapper.handle);
 +    wrapper.response_buffer.deinit(alloc);
 +    wrapper.render_state.deinit(alloc);
++    wrapper.history_graphics.deinit(alloc);
 +    alloc.destroy(wrapper);
 +}
 +
@@ -173,7 +243,85 @@ index 0000000..bb89214
 +    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return));
 +    const c = std.math.cast(u16, cols) orelse return;
 +    const r = std.math.cast(u16, rows) orelse return;
-+    _ = terminal_c.resize(wrapper.handle, c, r, 0, 0);
++    _ = terminal_c.resize(wrapper.handle, c, r, wrapper.cell_width, wrapper.cell_height);
++}
++
++pub fn setCellSize(ptr: ?*anyopaque, width: u32, height: u32) callconv(.c) void {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return));
++    if (width == wrapper.cell_width and height == wrapper.cell_height) return;
++    wrapper.cell_width = width;
++    wrapper.cell_height = height;
++    _ = terminal_c.resize(wrapper.handle, wrapper.terminal.cols, wrapper.terminal.rows, width, height);
++}
++
++pub fn graphicsStorage(ptr: ?*anyopaque) callconv(.c) ?*anyopaque {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return null));
++    const storage = &wrapper.terminal.screens.active.kitty_images;
++    return if (storage.images.count() != 0) storage else null;
++}
++
++pub fn graphicsBegin(ptr: ?*anyopaque, history_rows: usize) callconv(.c) u64 {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return 0));
++    if (graphicsStorage(ptr) == null) {
++        wrapper.graphics_iterator = null;
++        return 0;
++    }
++    const state = if (history_rows == 0) &wrapper.render_state else state: {
++        // Text scrollback is addressed separately by the JS renderer. Position
++        // images against the same rows without leaving Ghostty's viewport there.
++        const terminal = wrapper.terminal;
++        const pages = &terminal.screens.active.pages;
++        pages.scroll(.{ .delta_row = -@as(isize, @intCast(history_rows)) });
++        defer pages.scroll(.active);
++        wrapper.history_graphics.update(alloc, terminal) catch {
++            wrapper.graphics_iterator = null;
++            return 0;
++        };
++        break :state &wrapper.history_graphics;
++    };
++    wrapper.graphics_iterator = state.imagePlacementIterator();
++    return state.imagePlacementsGeneration();
++}
++
++// Wasm32 layout read by GraphicsReader in lib/kitty-graphics.ts.
++const GraphicsPlacement = extern struct {
++    generation: u64,
++    id: u32,
++    z: i32,
++    x: i32,
++    y: i32,
++    offset_x: u32,
++    offset_y: u32,
++    width: u32,
++    height: u32,
++    source_x: u32,
++    source_y: u32,
++    source_width: u32,
++    source_height: u32,
++};
++
++pub fn graphicsNext(ptr: ?*anyopaque, out: *GraphicsPlacement) callconv(.c) bool {
++    const wrapper: *TerminalWrapper = @ptrCast(@alignCast(ptr orelse return false));
++    if (wrapper.graphics_iterator) |*it| {
++        const p = it.next() orelse return false;
++        out.* = .{
++            .generation = p.image_generation,
++            .id = p.image_id,
++            .z = p.z,
++            .x = p.x,
++            .y = p.y,
++            .offset_x = p.offset_x,
++            .offset_y = p.offset_y,
++            .width = p.width,
++            .height = p.height,
++            .source_x = p.source_x,
++            .source_y = p.source_y,
++            .source_width = p.source_width,
++            .source_height = p.source_height,
++        };
++        return true;
++    }
++    return false;
 +}
 +
 +pub fn write(ptr: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
@@ -203,6 +351,9 @@ index 0000000..bb89214
 +    }
 +
 +    wrapper.render_state.update(alloc, wrapper.terminal) catch return .full;
++    // The active snapshot consumes row dirtiness. The separate history
++    // snapshot must rebuild overlapping rows, including placeholder cells.
++    if (wrapper.render_state.dirty != .false) wrapper.history_graphics.rows = 0;
 +
 +    // If screen switched, always return full dirty to force complete redraw
 +    if (screen_switched) {
