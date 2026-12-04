@@ -1,56 +1,27 @@
 #!/bin/bash
 set -euo pipefail
+cd "$(dirname "$0")/.."
 
 echo "🔨 Building ghostty-vt.wasm..."
 
-# Check for Zig
 if ! command -v zig &> /dev/null; then
-    echo "❌ Error: Zig not found"
-    echo ""
-    echo "Install Zig 0.15.2+:"
-    echo "  macOS:   brew install zig"
-    echo "  Linux:   https://ziglang.org/download/"
-    echo ""
+    echo "❌ Error: Zig not found. Install Zig 0.17.0 from https://ziglang.org/download/."
     exit 1
 fi
 
-ZIG_VERSION=$(zig version)
-echo "✓ Found Zig $ZIG_VERSION"
+echo "✓ Found Zig $(zig version)"
 
-# Initialize/update submodule
-if [ ! -d "ghostty/.git" ]; then
-    echo "📦 Initializing Ghostty submodule..."
+if [ ! -e ghostty/.git ]; then
     git submodule update --init --recursive
-else
-    echo "📦 Ghostty submodule already initialized"
 fi
 
-# Apply patch
-echo "🔧 Applying WASM API patch..."
-cd ghostty
-git apply --check ../patches/ghostty-wasm-api.patch || {
-    echo "❌ Patch doesn't apply cleanly"
-    echo "Ghostty may have changed. Check patches/ghostty-wasm-api.patch"
-    exit 1
-}
-git apply ../patches/ghostty-wasm-api.patch
+echo "🔧 Applying the Ghostty Web WASM adapter..."
+patch="$PWD/patches/ghostty-wasm-api.patch"
+git -C ghostty apply "$patch"
+trap 'git -C ghostty apply -R "$patch"' EXIT
 
-# Build WASM
-echo "⚙️  Building WASM (takes ~20 seconds)..."
-zig build lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall
-
-# Copy to project root
-cd ..
+echo "⚙️  Building WASM..."
+(cd ghostty && zig build -Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall)
 cp ghostty/zig-out/bin/ghostty-vt.wasm ./
 
-# Revert patch to keep submodule clean
-echo "🧹 Cleaning up..."
-cd ghostty
-git apply -R ../patches/ghostty-wasm-api.patch
-# Remove new files created by the patch
-rm -f include/ghostty/vt/terminal.h
-rm -f src/terminal/c/terminal.zig
-cd ..
-
-SIZE=$(du -h ghostty-vt.wasm | cut -f1)
-echo "✅ Built ghostty-vt.wasm ($SIZE)"
+echo "✅ Built ghostty-vt.wasm ($(wc -c < ghostty-vt.wasm) bytes)"

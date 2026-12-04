@@ -69,18 +69,13 @@ For a comprehensive client <-> server example, refer to the [demo](./demo/index.
 
 ## Development
 
-ghostty-web builds from Ghostty's source with a [patch](./patches/ghostty-wasm-api.patch) to expose additional
-functionality.
+ghostty-web builds the `libghostty-vt` WASM target from the Ghostty v1.4.0 submodule. A [compatibility patch](./patches/ghostty-wasm-api.patch) exposes the packed cell layout used by the Web renderer. Use the WASM file built alongside the library; the upstream WASM artifact exposes a different terminal and rendering API.
 
-> Requires Zig and Bun.
+> Requires Zig 0.17.0 and Bun.
 
 ```bash
 bun run build
 ```
-
-Mitchell Hashimoto (author of Ghostty) has [been working](https://mitchellh.com/writing/libghostty-is-coming) on `libghostty` which makes this all possible. The patches are very minimal thanks to the work the Ghostty team has done, and we expect them to get smaller.
-
-This library will eventually consume a native Ghostty WASM distribution once available, and will continue to provide an xterm.js compatible API.
 
 At Coder we're big fans of Ghostty, so kudos to that team for all the amazing work.
 
