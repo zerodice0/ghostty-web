@@ -9,7 +9,8 @@
  * Uses createIsolatedTerminal() to ensure each test gets its own WASM instance.
  */
 
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
+import { contrastRatio } from './render-colors';
 import type { Terminal } from './terminal';
 import { createIsolatedTerminal } from './test-helpers';
 
@@ -2595,6 +2596,65 @@ describe('Options Proxy handleOptionChange', () => {
       term.write('\r\nsecond\r\nthird');
       check(term.getScrollbackLine(0)!);
     } finally {
+      term.dispose();
+    }
+  });
+
+  test('paints contrast-corrected text and repaints it when the ratio changes', async () => {
+    const term = await createIsolatedTerminal({
+      cols: 8,
+      rows: 2,
+      minimumContrastRatio: 4.5,
+      theme: {
+        background: '#202020',
+        selectionBackground: '#777777',
+        selectionForeground: '#666666',
+      },
+    });
+    const ctx = document.createElement('canvas').getContext('2d')!;
+    const text = new Map<string, { color: string; alpha: number }>();
+    const backgrounds = new Map<number, string>();
+    ctx.fillText = (char) =>
+      text.set(char, { color: String(ctx.fillStyle), alpha: ctx.globalAlpha });
+    ctx.fillRect = (x, y) => {
+      if (y === 0) backgrounds.set(x, String(ctx.fillStyle));
+    };
+    const context = spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx);
+    try {
+      term.open(container);
+      term.write(
+        '\x1b[?25l' +
+          '\x1b[38;2;16;16;16;7mI\x1b[0m' +
+          'S' +
+          '\x1b[38;2;238;238;238;2mF\x1b[0m' +
+          '\x1b[38;2;34;34;34;2mD\x1b[0m' +
+          '\x1b[48;2;0;0;0;38;2;238;238;238mB\x1b[0m'
+      );
+      term.select(1, 0, 1);
+      const renderer = term.renderer!;
+      renderer.render(term.wasmTerm!, true);
+      const { width } = renderer.getMetrics();
+      const actualContrast = (char: string, background: number) =>
+        contrastRatio(Number.parseInt(text.get(char)!.color.slice(1), 16), background);
+      expect(backgrounds.get(0)).toBe('#101010');
+      expect(backgrounds.get(width)).toBe('#777777');
+      expect(backgrounds.get(4 * width)).toBe('#000000');
+      expect(actualContrast('I', 0x101010)).toBeGreaterThanOrEqual(4.5);
+      expect(actualContrast('S', 0x777777)).toBeGreaterThanOrEqual(4.5);
+      expect(text.get('F')).toEqual({ color: '#eeeeee', alpha: 0.5 });
+      expect(text.get('D')?.alpha).toBe(1);
+      expect(actualContrast('D', 0x202020)).toBeGreaterThanOrEqual(2.25);
+      expect(text.get('B')).toEqual({ color: '#eeeeee', alpha: 1 });
+
+      text.clear();
+      term.options.minimumContrastRatio = 7;
+      expect(actualContrast('I', 0x101010)).toBeGreaterThanOrEqual(7);
+      text.clear();
+      term.options.minimumContrastRatio = 1;
+      expect(text.get('I')).toEqual({ color: '#202020', alpha: 1 });
+      expect(text.get('S')).toEqual({ color: '#666666', alpha: 1 });
+    } finally {
+      context.mockRestore();
       term.dispose();
     }
   });

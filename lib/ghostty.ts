@@ -783,6 +783,7 @@ export class GhosttyTerminal {
           width: 1,
           hyperlink_id: 0,
           grapheme_len: 0,
+          explicit_bg: false,
         });
       }
     }

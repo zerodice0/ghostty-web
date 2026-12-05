@@ -67,7 +67,10 @@ term.onData((data) => websocket.send(data));
 websocket.onmessage = (e) => term.write(e.data);
 ```
 
-`lineHeight` scales the measured row height (default `1.2`; set it to `1` for the unexpanded font metrics).
+**xterm.js compatibility change:** `lineHeight` scales the measured row height and defaults to `1.2`
+(instead of xterm.js's `1.0`). Values below `1` are invalid in xterm.js and fall back to `1.2` in
+this fork. Set `lineHeight: 1` explicitly to use the unexpanded font metrics.
+
 `minimumContrastRatio` defaults to `1` (off) and accepts values from `1` to `21`. It adjusts text whose color
 misses the target against its cell background. Faint text has half the target; box drawing, blocks,
 and Powerline separators keep their original colors.

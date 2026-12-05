@@ -300,6 +300,13 @@ export function drawCustomGlyph(
     const cross = horizontal ? centerY : centerX;
     const length = horizontal ? width : height;
     const perpendicular = horizontal ? 1 : 0;
+    const opposite = (arm + 2) % 4;
+    const perpendicularWeight = Math.max(
+      Number(strokes[perpendicular]),
+      Number(strokes[perpendicular + 2])
+    );
+    const thickness = weight === 2 ? light * 2 : light;
+    const joinThickness = perpendicularWeight === 2 ? light * 2 : light;
     const lanes = weight === 3 ? [-1, 1] : [0];
     for (const lane of lanes) {
       let end = axis;
@@ -307,16 +314,20 @@ export function drawCustomGlyph(
         const near = perpendicular + (lane > 0 ? 2 : 0);
         const far = perpendicular + (lane < 0 ? 2 : 0);
         if (strokes[near] === '3') end += positive ? laneGap : -laneGap;
-        else if (strokes[far] === '3' && strokes[(arm + 2) % 4] !== '3') {
+        else if (strokes[far] === '3' && strokes[opposite] !== '3') {
           end += positive ? -laneGap : laneGap;
         }
-      } else if (strokes[perpendicular] === '3' || strokes[perpendicular + 2] === '3') {
-        const through = strokes[perpendicular] === '3' && strokes[perpendicular + 2] === '3';
-        end += (positive === through ? 1 : -1) * laneGap;
+      } else if (perpendicularWeight === 3) {
+        // As in Ghostty, a tee stops at the near rail; a crossing reaches both rails.
+        const stopsAtNearRail =
+          strokes[perpendicular] === strokes[perpendicular + 2] &&
+          strokes[opposite] !== strokes[arm];
+        end += (positive === stopsAtNearRail ? 1 : -1) * laneGap;
       }
-      const thickness = weight === 2 ? light * 2 : light;
       const crossStart = Math.floor(cross + lane * laneGap - thickness / 2);
-      const inner = positive ? Math.floor(end - light / 2) : Math.ceil(end + light / 2);
+      // Match the actual edges of the perpendicular stroke, including odd pixel widths.
+      const joinStart = Math.floor(end - joinThickness / 2);
+      const inner = positive ? joinStart : joinStart + joinThickness;
       const a = positive ? Math.max(0, inner) : 0;
       const b = positive ? length : Math.min(length, inner);
       const crossLength = horizontal ? height : width;

@@ -2,8 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { drawCustomGlyph, isCustomGlyph } from './custom-glyphs';
 
 function drawing(codepoint: number, dpr: number, col = 0, row = 0) {
-  const width = Math.ceil(7.5 * dpr);
-  const height = 18 * dpr;
+  const width = Math.round(7.5 * dpr);
+  const height = Math.round(18 * dpr);
   const boxes: number[][] = [];
   const points: number[][] = [];
   const opacity: number[] = [];
@@ -43,8 +43,8 @@ function inkAt(boxes: number[][], x: number, y: number) {
 }
 
 describe('custom cell glyphs', () => {
-  for (const dpr of [1, 2, 3]) {
-    test(`light and double horizontals have no seams or soft edges at DPR ${dpr}`, () => {
+  for (const dpr of [1, 1.5, 2, 2.625, 3]) {
+    test(`light, heavy and double horizontals have no seams or soft edges at DPR ${dpr}`, () => {
       for (const codepoint of [0x2500, 0x2501, 0x2550]) {
         const a = drawing(codepoint, dpr);
         const b = drawing(codepoint, dpr, 1);
@@ -52,7 +52,9 @@ describe('custom cell glyphs', () => {
           expect(coord).toBeCloseTo(Math.round(coord), 8);
         }
         const profile = Array.from({ length: a.height }, (_, y) => inkAt(a.boxes, 0.5, y + 0.5));
-        expect(profile.filter(Boolean)).toHaveLength(codepoint === 0x2500 ? dpr : 2 * dpr);
+        expect(profile.filter(Boolean)).toHaveLength(
+          Math.round(dpr) * (codepoint === 0x2500 ? 1 : 2)
+        );
         for (let x = 0; x < 2 * a.width; x++) {
           expect(
             profile.every((ink, y) => inkAt([...a.boxes, ...b.boxes], x + 0.5, y + 0.5) === ink)
@@ -60,7 +62,9 @@ describe('custom cell glyphs', () => {
         }
       }
     });
+  }
 
+  for (const dpr of [1, 2, 3]) {
     test(`corners, junctions and arcs meet straight strokes at DPR ${dpr}`, () => {
       for (const [codepoint, horizontal, vertical] of [
         [0x250c, 0x2500, 0x2502],
@@ -102,6 +106,78 @@ describe('custom cell glyphs', () => {
         [powerline.width * 2, powerline.height / 2],
         [powerline.width, powerline.height],
       ]);
+    });
+  }
+
+  for (const dpr of [1, 1.5, 2, 2.625, 3]) {
+    test(`heavy and mixed joins fill their outer corners at DPR ${dpr}`, () => {
+      for (const [codepoint, railX, railY, xSign, ySign] of [
+        [0x250f, 0x2503, 0x2501, 1, 1], // ┏
+        [0x2513, 0x2503, 0x2501, -1, 1], // ┓
+        [0x2517, 0x2503, 0x2501, 1, -1], // ┗
+        [0x251b, 0x2503, 0x2501, -1, -1], // ┛
+        [0x2532, 0x2503, 0x2501, 1, 1], // ┲
+        [0x2522, 0x2503, 0x2501, 1, 1], // ┢
+        [0x250d, 0x2502, 0x2501, 1, 1], // ┍
+        [0x250e, 0x2503, 0x2500, 1, 1], // ┎
+      ]) {
+        const [left, , width] = drawing(railX, dpr).boxes[0];
+        const [, top, , height] = drawing(railY, dpr).boxes[0];
+        const x = xSign === 1 ? left + 0.5 : left + width - 0.5;
+        const y = ySign === 1 ? top + 0.5 : top + height - 0.5;
+        expect(inkAt(drawing(codepoint, dpr).boxes, x, y)).toBe(true);
+      }
+    });
+
+    test(`single strokes cross both double rails and tees stop at the near rail at DPR ${dpr}`, () => {
+      for (const [cross, tee, single, double, vertical] of [
+        [0x256a, 0x2564, 0x2502, 0x2550, true], // ╪ ╤
+        [0x256b, 0x255f, 0x2500, 0x2551, false], // ╫ ╟
+      ] as const) {
+        const full = drawing(cross, dpr);
+        const branch = drawing(tee, dpr);
+        const singleLine = drawing(single, dpr);
+        const doubleLine = drawing(double, dpr);
+        for (let y = 0; y < full.height; y++) {
+          for (let x = 0; x < full.width; x++) {
+            const px = x + 0.5;
+            const py = y + 0.5;
+            const rail = inkAt(doubleLine.boxes, px, py);
+            const axis = vertical ? py : px;
+            const farEdge = vertical ? doubleLine.boxes[1][1] : doubleLine.boxes[1][0];
+            const stroke = inkAt(singleLine.boxes, px, py);
+            expect(inkAt(full.boxes, px, py)).toBe(rail || stroke);
+            expect(inkAt(branch.boxes, px, py)).toBe(rail || (stroke && axis >= farEdge));
+          }
+        }
+      }
+    });
+
+    test(`dashes leave a deliberate gap at cell boundaries at DPR ${dpr}`, () => {
+      for (const [codepoint, dashCount, vertical] of [
+        [0x254c, 2, false], // ╌
+        [0x2505, 3, false], // ┅
+        [0x250a, 4, true], // ┊
+      ] as const) {
+        const a = drawing(codepoint, dpr);
+        const b = drawing(codepoint, dpr, vertical ? 0 : 1, vertical ? 1 : 0);
+        expect(a.boxes).toHaveLength(dashCount);
+        expect(b.boxes).toHaveLength(dashCount);
+        const boxes = [...a.boxes, ...b.boxes];
+        for (const coord of boxes.flat()) {
+          expect(coord).toBeCloseTo(Math.round(coord), 8);
+        }
+        const boundary = vertical ? a.height : a.width;
+        const crossPixel = a.boxes[0][vertical ? 0 : 1] + 0.5;
+        const ink = (axis: number) =>
+          vertical ? inkAt(boxes, crossPixel, axis) : inkAt(boxes, axis, crossPixel);
+        const pixelRuns = Array.from({ length: boundary * 2 }, (_, i) => ink(i + 0.5));
+        expect(pixelRuns.filter((filled, i) => filled && !pixelRuns[i - 1])).toHaveLength(
+          dashCount * 2
+        );
+        expect(ink(boundary - 0.5)).toBe(false);
+        expect(ink(boundary + 0.5)).toBe(true);
+      }
     });
   }
 
