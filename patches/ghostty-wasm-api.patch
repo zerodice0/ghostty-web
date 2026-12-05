@@ -369,7 +369,7 @@ new file mode 100644
 index 0000000..dd435ff
 --- /dev/null
 +++ b/src/terminal/c/web_compat.zig
-@@ -0,0 +1,977 @@
+@@ -0,0 +1,981 @@
 +//! Ghostty Web's packed-cell adapter for the libghostty-vt WASM build.
 +
 +const std = @import("std");
@@ -416,7 +416,7 @@ index 0000000..dd435ff
 +    width: u8,
 +    hyperlink_id: u16,
 +    grapheme_len: u8 = 0, // Number of extra codepoints beyond first
-+    _pad: u8 = 0,
++    explicit_bg: u8 = 0, // 1 if a cell background was specified, including pure black
 +};
 +
 +/// Dirty state
@@ -830,7 +830,8 @@ index 0000000..dd435ff
 +                .palette => |i| rs.colors.palette[i],
 +                .rgb => |rgb| rgb,
 +            };
-+            const bg: color.RGB = if (sty.bg(cell, &rs.colors.palette)) |rgb| rgb else rs.colors.background;
++            const explicit_bg = sty.bg(cell, &rs.colors.palette);
++            const bg = explicit_bg orelse rs.colors.background;
 +
 +            // Build flags
 +            var flags: u8 = 0;
@@ -865,6 +866,7 @@ index 0000000..dd435ff
 +                },
 +                .hyperlink_id = if (cell.hyperlink) 1 else 0,
 +                .grapheme_len = grapheme_len,
++                .explicit_bg = @intFromBool(explicit_bg != null),
 +            };
 +            idx += 1;
 +        }
@@ -1023,7 +1025,8 @@ index 0000000..dd435ff
 +            .palette => |i| rs.colors.palette[i],
 +            .rgb => |rgb| rgb,
 +        };
-+        const bg: color.RGB = if (sty.bg(cell, &rs.colors.palette)) |rgb| rgb else rs.colors.background;
++        const explicit_bg = sty.bg(cell, &rs.colors.palette);
++        const bg = explicit_bg orelse rs.colors.background;
 +
 +        // Build flags
 +        var flags: u8 = 0;
@@ -1058,6 +1061,7 @@ index 0000000..dd435ff
 +            },
 +            .hyperlink_id = if (cell.hyperlink) 1 else 0,
 +            .grapheme_len = grapheme_len,
++            .explicit_bg = @intFromBool(explicit_bg != null),
 +        };
 +    }
 +    return @intCast(cols);

@@ -576,6 +576,7 @@ export interface GhosttyCell {
   width: number; // u8 (character width: 1=normal, 2=wide, etc.)
   hyperlink_id: number; // u16 (0 = no link, >0 = hyperlink ID in set)
   grapheme_len: number; // u8 (number of extra codepoints beyond first)
+  explicit_bg?: boolean; // u8 in WASM; distinguishes explicit black from default black
 }
 
 /**

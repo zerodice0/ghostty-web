@@ -258,10 +258,12 @@ describe('Kitty graphics', () => {
 
       expect(draw).toHaveBeenCalledTimes(1);
       const [x, y, width, height] = draw.mock.calls[0].slice(5) as number[];
-      expect(x).toBeCloseTo(9 + (2 * 9) / Math.round(9 * dpr), 8);
-      expect(y).toBeCloseTo(17 + (4 * 17) / Math.round(17 * dpr), 8);
-      expect(x + width).toBeCloseTo(3 * 9, 8);
-      expect(y + height).toBeCloseTo(3 * 17, 8);
+      const cellWidthPx = Math.ceil(9 * dpr);
+      const cellHeightPx = Math.round(17 * 1.2 * dpr);
+      expect(x * dpr).toBeCloseTo(cellWidthPx + 2, 8);
+      expect(y * dpr).toBeCloseTo(cellHeightPx + 4, 8);
+      expect((x + width) * dpr).toBeCloseTo(3 * cellWidthPx, 8);
+      expect((y + height) * dpr).toBeCloseTo(3 * cellHeightPx, 8);
     } finally {
       hiDpi.dispose();
       draw.mockRestore();
@@ -748,17 +750,17 @@ describe('Kitty graphics terminal configuration', () => {
     try {
       terminal.open(document.createElement('div'));
       terminal.write('\x1b[?2048h\x1b[?2026h');
-      expect(responses).toEqual(['\x1b[48;4;8;68;64t']);
+      expect(responses).toEqual(['\x1b[48;4;8;80;64t']);
       expect(terminal.getMode(2026)).toBe(true);
       terminal.options.fontSize = 19;
       expect(terminal.getMode(2026)).toBe(true);
-      expect(responses).toEqual(['\x1b[48;4;8;68;64t', '\x1b[48;4;8;84;64t']);
+      expect(responses).toEqual(['\x1b[48;4;8;80;64t', '\x1b[48;4;8;100;64t']);
       terminal.resize(10, 5);
       expect(terminal.getMode(2026)).toBe(false);
       expect(responses).toEqual([
-        '\x1b[48;4;8;68;64t',
-        '\x1b[48;4;8;84;64t',
-        '\x1b[48;5;10;105;80t',
+        '\x1b[48;4;8;80;64t',
+        '\x1b[48;4;8;100;64t',
+        '\x1b[48;5;10;125;80t',
       ]);
     } finally {
       terminal.dispose();

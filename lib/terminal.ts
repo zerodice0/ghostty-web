@@ -34,7 +34,7 @@ import type {
 import { LinkDetector } from './link-detector';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
-import { CanvasRenderer } from './renderer';
+import { CanvasRenderer, DEFAULT_LINE_HEIGHT } from './renderer';
 import { SelectionManager } from './selection-manager';
 import {
   DEFAULT_KITTY_BITMAP_MEMORY_LIMIT,
@@ -157,6 +157,8 @@ export class Terminal implements ITerminalCore {
       kittyPlacementLimit: options.kittyPlacementLimit ?? DEFAULT_KITTY_PLACEMENT_LIMIT,
       fontSize: options.fontSize ?? 15,
       fontFamily: options.fontFamily ?? 'monospace',
+      lineHeight: options.lineHeight ?? DEFAULT_LINE_HEIGHT,
+      minimumContrastRatio: options.minimumContrastRatio ?? 1,
       allowTransparency: options.allowTransparency ?? false,
       convertEol: options.convertEol ?? false,
       disableStdin: options.disableStdin ?? false,
@@ -230,6 +232,20 @@ export class Terminal implements ITerminalCore {
         }
         break;
 
+      case 'lineHeight':
+        if (this.renderer) {
+          this.renderer.setLineHeight(this.options.lineHeight);
+          this.handleFontChange();
+        }
+        break;
+
+      case 'minimumContrastRatio':
+        if (this.renderer && this.wasmTerm) {
+          this.renderer.setMinimumContrastRatio(this.options.minimumContrastRatio);
+          this.renderer.render(this.wasmTerm, true, this.viewportY, this);
+        }
+        break;
+
       case 'cols':
       case 'rows':
         // Redirect to resize method
@@ -239,7 +255,7 @@ export class Terminal implements ITerminalCore {
   }
 
   /**
-   * Handle font changes (fontSize or fontFamily)
+   * Handle font or line height changes
    * Updates canvas size to match new font metrics and forces a full re-render
    */
   private handleFontChange(): void {
@@ -252,13 +268,6 @@ export class Terminal implements ITerminalCore {
 
     // Resize canvas to match new font metrics
     this.renderer.resize(this.cols, this.rows);
-
-    // Update canvas element dimensions to match renderer
-    const metrics = this.renderer.getMetrics();
-    this.canvas.width = metrics.width * this.cols;
-    this.canvas.height = metrics.height * this.rows;
-    this.canvas.style.width = `${metrics.width * this.cols}px`;
-    this.canvas.style.height = `${metrics.height * this.rows}px`;
 
     // Force full re-render with new font and deliver any mode 2048 report now.
     this.renderer.render(this.wasmTerm, true, this.viewportY, this);
@@ -436,6 +445,8 @@ export class Terminal implements ITerminalCore {
       this.renderer = new CanvasRenderer(this.canvas, {
         fontSize: this.options.fontSize,
         fontFamily: this.options.fontFamily,
+        lineHeight: this.options.lineHeight,
+        minimumContrastRatio: this.options.minimumContrastRatio,
         cursorStyle: this.options.cursorStyle,
         cursorBlink: this.options.cursorBlink,
         theme: this.options.theme,
@@ -709,13 +720,6 @@ export class Terminal implements ITerminalCore {
 
       // Resize renderer
       this.renderer!.resize(cols, rows);
-
-      // Update canvas dimensions
-      const metrics = this.renderer!.getMetrics();
-      this.canvas!.width = metrics.width * cols;
-      this.canvas!.height = metrics.height * rows;
-      this.canvas!.style.width = `${metrics.width * cols}px`;
-      this.canvas!.style.height = `${metrics.height * rows}px`;
 
       // Fire resize event
       this.resizeEmitter.fire({ cols, rows });

@@ -10,6 +10,7 @@
  * - Dirty line optimization for 60 FPS
  */
 
+import { drawCustomGlyph, isCustomGlyph } from './custom-glyphs';
 import type { ITheme } from './interfaces';
 import {
   type GraphicsPixels,
@@ -17,6 +18,14 @@ import {
   type GraphicsReader,
   copyGraphicsPixels,
 } from './kitty-graphics';
+import {
+  FAINT_OPACITY,
+  adjustTextContrast,
+  normalizeContrastRatio,
+  packRgb,
+  parseCanvasRgb,
+  rgbCss,
+} from './render-colors';
 import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
 import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
@@ -55,6 +64,8 @@ export interface IScrollbackProvider {
 export interface RendererOptions {
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
+  lineHeight?: number; // Default: 1.2
+  minimumContrastRatio?: number; // Default: 1 (disabled)
   cursorStyle?: 'block' | 'underline' | 'bar'; // Default: 'block'
   cursorBlink?: boolean; // Default: false
   theme?: ITheme;
@@ -84,6 +95,12 @@ export interface FontMetrics {
 // ============================================================================
 // Default Theme
 // ============================================================================
+
+export const DEFAULT_LINE_HEIGHT = 1.2;
+
+function normalizeLineHeight(value = DEFAULT_LINE_HEIGHT): number {
+  return Number.isFinite(value) && value >= 1 ? value : DEFAULT_LINE_HEIGHT;
+}
 
 export const DEFAULT_THEME: Required<ITheme> = {
   foreground: '#d4d4d4',
@@ -121,6 +138,12 @@ export class CanvasRenderer {
   private ctx: CanvasRenderingContext2D;
   private fontSize: number;
   private fontFamily: string;
+  private lineHeight: number;
+  private minimumContrastRatio: number;
+  private contrastCache = new Map<number, string | undefined>();
+  private themeBackground?: number;
+  private selectionBackground?: number;
+  private selectionForeground?: number;
   private cursorStyle: 'block' | 'underline' | 'bar';
   private cursorBlink: boolean;
   private theme: Required<ITheme>;
@@ -128,7 +151,6 @@ export class CanvasRenderer {
   private metrics: FontMetrics;
   private cellWidthPx = 0;
   private cellHeightPx = 0;
-  private palette: string[];
 
   // Cursor blinking state
   private cursorVisible: boolean = true;
@@ -186,35 +208,19 @@ export class CanvasRenderer {
     // Apply options
     this.fontSize = options.fontSize ?? 15;
     this.fontFamily = options.fontFamily ?? 'monospace';
+    this.lineHeight = normalizeLineHeight(options.lineHeight);
+    this.minimumContrastRatio = normalizeContrastRatio(options.minimumContrastRatio ?? 1);
     this.cursorStyle = options.cursorStyle ?? 'block';
     this.cursorBlink = options.cursorBlink ?? false;
     this.theme = { ...DEFAULT_THEME, ...options.theme };
-    this.devicePixelRatio = options.devicePixelRatio ?? window.devicePixelRatio ?? 1;
+    this.updateThemeColors();
+    const dpr = options.devicePixelRatio ?? window.devicePixelRatio;
+    this.devicePixelRatio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
     this.kittyBitmapMemoryLimit =
       options.kittyBitmapMemoryLimit ?? DEFAULT_KITTY_BITMAP_MEMORY_LIMIT;
     if (!Number.isSafeInteger(this.kittyBitmapMemoryLimit) || this.kittyBitmapMemoryLimit < 0) {
       throw new RangeError('Kitty bitmap memory limit must be a non-negative safe integer');
     }
-
-    // Build color palette (16 ANSI colors)
-    this.palette = [
-      this.theme.black,
-      this.theme.red,
-      this.theme.green,
-      this.theme.yellow,
-      this.theme.blue,
-      this.theme.magenta,
-      this.theme.cyan,
-      this.theme.white,
-      this.theme.brightBlack,
-      this.theme.brightRed,
-      this.theme.brightGreen,
-      this.theme.brightYellow,
-      this.theme.brightBlue,
-      this.theme.brightMagenta,
-      this.theme.brightCyan,
-      this.theme.brightWhite,
-    ];
 
     // Measure font metrics
     this.metrics = this.measureFont();
@@ -238,23 +244,19 @@ export class CanvasRenderer {
     ctx.font = `${this.fontSize}px ${this.fontFamily}`;
 
     // Measure width using 'M' (typically widest character)
-    const widthMetrics = ctx.measureText('M');
-    const width = Math.ceil(widthMetrics.width);
+    const metrics = ctx.measureText('M');
+    const ascent = metrics.actualBoundingBoxAscent || this.fontSize * 0.8;
+    const descent = metrics.actualBoundingBoxDescent || this.fontSize * 0.2;
+    const naturalHeight = Math.ceil(ascent + descent) + 2;
+    const dpr = this.devicePixelRatio;
 
-    // Measure height using ascent + descent with padding for glyph overflow
-    const ascent = widthMetrics.actualBoundingBoxAscent || this.fontSize * 0.8;
-    const descent = widthMetrics.actualBoundingBoxDescent || this.fontSize * 0.2;
-
-    // Add 2px padding to height to account for glyphs that overflow (like 'f', 'd', 'g', 'p')
-    // and anti-aliasing pixels
-    const height = Math.ceil(ascent + descent) + 2;
-    const baseline = Math.ceil(ascent) + 1; // Offset baseline by half the padding
-
-    // Kitty geometry uses device pixels, as in native Ghostty. Text and the
-    // scaled canvas context continue to use CSS pixels.
-    this.cellWidthPx = Math.round(width * this.devicePixelRatio);
-    this.cellHeightPx = Math.round(height * this.devicePixelRatio);
-    return { width, height, baseline };
+    // Round once, in the backing store. Fit, selection, mouse and cursor use the
+    // same grid in CSS pixels; Kitty uses the integer backing-store cell size.
+    this.cellWidthPx = Math.max(1, Math.ceil(metrics.width * dpr));
+    this.cellHeightPx = Math.max(1, Math.round(naturalHeight * this.lineHeight * dpr));
+    const height = this.cellHeightPx / dpr;
+    const baseline = Math.ceil(ascent) + 1 + (height - naturalHeight) / 2;
+    return { width: this.cellWidthPx / dpr, height, baseline: Math.round(baseline * dpr) / dpr };
   }
 
   /**
@@ -268,8 +270,36 @@ export class CanvasRenderer {
   // Color Conversion
   // ==========================================================================
 
-  private rgbToCSS(r: number, g: number, b: number): string {
-    return `rgb(${r}, ${g}, ${b})`;
+  private updateThemeColors(): void {
+    const previous = this.ctx.fillStyle;
+    const normalize = (style: string) => {
+      this.ctx.fillStyle = 'transparent';
+      this.ctx.fillStyle = style;
+      return typeof this.ctx.fillStyle === 'string'
+        ? parseCanvasRgb(this.ctx.fillStyle)
+        : undefined;
+    };
+    this.themeBackground = normalize(this.theme.background);
+    this.selectionBackground = normalize(this.theme.selectionBackground);
+    this.selectionForeground = normalize(this.theme.selectionForeground);
+    this.ctx.fillStyle = previous;
+  }
+
+  private cellBackground(cell: GhosttyCell): number | undefined {
+    if (cell.flags & CellFlags.INVERSE) return packRgb(cell.fg_r, cell.fg_g, cell.fg_b);
+    const bg = packRgb(cell.bg_r, cell.bg_g, cell.bg_b);
+    // Default black in WASM is a placeholder for the canvas theme; explicit black is not.
+    return bg || cell.explicit_bg ? bg : undefined;
+  }
+
+  private contrastColor(fg: number, bg: number, faint: boolean): string | undefined {
+    const key = (bg * 0x1000000 + fg) * 2 + Number(faint);
+    if (!this.contrastCache.has(key)) {
+      const adjusted = adjustTextContrast(fg, bg, this.minimumContrastRatio, faint);
+      if (this.contrastCache.size >= 4096) this.contrastCache.clear();
+      this.contrastCache.set(key, adjusted === undefined ? undefined : rgbCss(adjusted));
+    }
+    return this.contrastCache.get(key);
   }
 
   // ==========================================================================
@@ -280,16 +310,18 @@ export class CanvasRenderer {
    * Resize canvas to fit terminal dimensions
    */
   public resize(cols: number, rows: number): void {
-    const cssWidth = cols * this.metrics.width;
-    const cssHeight = rows * this.metrics.height;
+    const pixelWidth = cols * this.cellWidthPx;
+    const pixelHeight = rows * this.cellHeightPx;
+    const cssWidth = pixelWidth / this.devicePixelRatio;
+    const cssHeight = pixelHeight / this.devicePixelRatio;
 
     // Set CSS size (what user sees)
     this.canvas.style.width = `${cssWidth}px`;
     this.canvas.style.height = `${cssHeight}px`;
 
     // Set actual canvas size (scaled for DPI)
-    this.canvas.width = cssWidth * this.devicePixelRatio;
-    this.canvas.height = cssHeight * this.devicePixelRatio;
+    this.canvas.width = pixelWidth;
+    this.canvas.height = pixelHeight;
 
     // Scale context to match DPI (setting canvas.width/height resets the context)
     this.ctx.scale(this.devicePixelRatio, this.devicePixelRatio);
@@ -359,8 +391,8 @@ export class CanvasRenderer {
 
     // Resize canvas if dimensions changed
     const needsResize =
-      this.canvas.width !== dims.cols * this.metrics.width * this.devicePixelRatio ||
-      this.canvas.height !== dims.rows * this.metrics.height * this.devicePixelRatio;
+      this.canvas.width !== dims.cols * this.cellWidthPx ||
+      this.canvas.height !== dims.rows * this.cellHeightPx;
 
     if (needsResize) {
       this.resize(dims.cols, dims.rows);
@@ -781,23 +813,9 @@ export class CanvasRenderer {
       return; // Selection background replaces cell background
     }
 
-    // Extract background color and handle inverse
-    let bg_r = cell.bg_r,
-      bg_g = cell.bg_g,
-      bg_b = cell.bg_b;
-
-    if (cell.flags & CellFlags.INVERSE) {
-      // When inverted, background becomes foreground
-      bg_r = cell.fg_r;
-      bg_g = cell.fg_g;
-      bg_b = cell.fg_b;
-    }
-
-    // Only draw cell background if it's different from the default (black)
-    // This lets the theme background (drawn earlier) show through for default cells
-    const isDefaultBg = bg_r === 0 && bg_g === 0 && bg_b === 0;
-    if (!isDefaultBg) {
-      this.ctx.fillStyle = this.rgbToCSS(bg_r, bg_g, bg_b);
+    const background = this.cellBackground(cell);
+    if (background !== undefined) {
+      this.ctx.fillStyle = rgbCss(background);
       this.ctx.fillRect(cellX, cellY, cellWidth, this.metrics.height);
     }
   }
@@ -819,59 +837,58 @@ export class CanvasRenderer {
       return;
     }
 
-    // Check if this cell is selected
-    const isSelected = this.isInSelection(x, y);
-
-    // Set text style
-    let fontStyle = '';
-    if (cell.flags & CellFlags.ITALIC) fontStyle += 'italic ';
-    if (cell.flags & CellFlags.BOLD) fontStyle += 'bold ';
-    this.ctx.font = `${fontStyle}${this.fontSize}px ${this.fontFamily}`;
-
-    // Set text color - use override, selection foreground, or normal color
-    if (colorOverride) {
-      this.ctx.fillStyle = colorOverride;
-    } else if (isSelected) {
-      this.ctx.fillStyle = this.theme.selectionForeground;
-    } else {
-      // Extract colors and handle inverse
-      let fg_r = cell.fg_r,
-        fg_g = cell.fg_g,
-        fg_b = cell.fg_b;
-
-      if (cell.flags & CellFlags.INVERSE) {
-        // When inverted, foreground becomes background
-        fg_r = cell.bg_r;
-        fg_g = cell.bg_g;
-        fg_b = cell.bg_b;
+    const selected = this.isInSelection(x, y);
+    const faint = !colorOverride && Boolean(cell.flags & CellFlags.FAINT);
+    const custom = isCustomGlyph(cell.codepoint);
+    const hasInk = cell.codepoint > 32 || cell.grapheme_len > 0;
+    const decorated = cell.flags & (CellFlags.UNDERLINE | CellFlags.STRIKETHROUGH);
+    let adjusted: string | undefined;
+    if (hasInk || decorated) {
+      let foreground: number | undefined;
+      if (selected) {
+        foreground = this.selectionForeground;
+      } else if (cell.flags & CellFlags.INVERSE) {
+        const bg = packRgb(cell.bg_r, cell.bg_g, cell.bg_b);
+        foreground = bg || cell.explicit_bg ? bg : (this.themeBackground ?? bg);
+      } else {
+        foreground = packRgb(cell.fg_r, cell.fg_g, cell.fg_b);
       }
-
-      this.ctx.fillStyle = this.rgbToCSS(fg_r, fg_g, fg_b);
+      if (!colorOverride && !custom && this.minimumContrastRatio > 1 && foreground !== undefined) {
+        const background = selected
+          ? this.selectionBackground
+          : (this.cellBackground(cell) ?? this.themeBackground);
+        if (background !== undefined) adjusted = this.contrastColor(foreground, background, faint);
+      }
+      this.ctx.fillStyle =
+        colorOverride ??
+        adjusted ??
+        (selected ? this.theme.selectionForeground : rgbCss(foreground ?? 0));
     }
 
-    // Apply faint effect
-    if (cell.flags & CellFlags.FAINT) {
-      this.ctx.globalAlpha = 0.5;
-    }
+    // An adjusted faint color already includes the intended opacity against the cell background.
+    const previousAlpha = this.ctx.globalAlpha;
+    if (faint && adjusted === undefined) this.ctx.globalAlpha *= FAINT_OPACITY;
 
-    // Draw text
-    const textX = cellX;
-    const textY = cellY + this.metrics.baseline;
-
-    // Get the character to render - use grapheme lookup for complex scripts
-    let char: string;
-    if (cell.grapheme_len > 0 && this.currentBuffer?.getGraphemeString) {
-      // Cell has additional codepoints - get full grapheme cluster
-      char = this.currentBuffer.getGraphemeString(y, x);
-    } else {
-      // Simple cell - single codepoint
-      char = String.fromCodePoint(cell.codepoint || 32); // Default to space if null
-    }
-    this.ctx.fillText(char, textX, textY);
-
-    // Reset alpha
-    if (cell.flags & CellFlags.FAINT) {
-      this.ctx.globalAlpha = 1.0;
+    if (custom) {
+      drawCustomGlyph(
+        this.ctx,
+        cell.codepoint,
+        x * this.cellWidthPx,
+        y * this.cellHeightPx,
+        cell.width * this.cellWidthPx,
+        this.cellHeightPx,
+        this.devicePixelRatio
+      );
+    } else if (hasInk) {
+      let fontStyle = '';
+      if (cell.flags & CellFlags.ITALIC) fontStyle += 'italic ';
+      if (cell.flags & CellFlags.BOLD) fontStyle += 'bold ';
+      this.ctx.font = `${fontStyle}${this.fontSize}px ${this.fontFamily}`;
+      const char =
+        cell.grapheme_len > 0 && this.currentBuffer?.getGraphemeString
+          ? this.currentBuffer.getGraphemeString(y, x)
+          : String.fromCodePoint(cell.codepoint || 32);
+      this.ctx.fillText(char, cellX, cellY + this.metrics.baseline);
     }
 
     // Draw underline
@@ -895,6 +912,8 @@ export class CanvasRenderer {
       this.ctx.lineTo(cellX + cellWidth, strikeY);
       this.ctx.stroke();
     }
+
+    this.ctx.globalAlpha = previousAlpha;
 
     // Draw hyperlink underline (for OSC8 hyperlinks)
     if (cell.hyperlink_id > 0) {
@@ -1009,25 +1028,17 @@ export class CanvasRenderer {
   public setTheme(theme: ITheme): void {
     this.theme = { ...DEFAULT_THEME, ...theme };
 
-    // Rebuild palette
-    this.palette = [
-      this.theme.black,
-      this.theme.red,
-      this.theme.green,
-      this.theme.yellow,
-      this.theme.blue,
-      this.theme.magenta,
-      this.theme.cyan,
-      this.theme.white,
-      this.theme.brightBlack,
-      this.theme.brightRed,
-      this.theme.brightGreen,
-      this.theme.brightYellow,
-      this.theme.brightBlue,
-      this.theme.brightMagenta,
-      this.theme.brightCyan,
-      this.theme.brightWhite,
-    ];
+    this.updateThemeColors();
+  }
+
+  public setLineHeight(value: number): void {
+    this.lineHeight = normalizeLineHeight(value);
+    this.metrics = this.measureFont();
+  }
+
+  public setMinimumContrastRatio(value: number): void {
+    this.minimumContrastRatio = normalizeContrastRatio(value);
+    this.contrastCache.clear();
   }
 
   /**
