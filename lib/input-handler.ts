@@ -382,16 +382,15 @@ export class InputHandler {
     // candidate UI, belong to the native IME. Backspace may edit the preedit
     // even when the keyboard doesn't mark that particular keydown as composing.
     this.lastKeyDownData = null;
+    if (event.isComposing || event.keyCode === 229 || event.key === 'Process') return;
+    this.recoverComposition();
     if (
-      event.isComposing ||
-      event.keyCode === 229 ||
-      event.key === 'Process' ||
-      (this.preedit !== undefined &&
-        (['Alt', 'AltGraph', 'Control', 'Meta', 'Shift'].includes(event.key) ||
-          (!event.ctrlKey &&
-            !event.altKey &&
-            !event.metaKey &&
-            (event.key === 'Backspace' || /^\p{L}$/u.test(event.key)))))
+      this.preedit !== undefined &&
+      (['Alt', 'AltGraph', 'Control', 'Meta', 'Shift'].includes(event.key) ||
+        (!event.ctrlKey &&
+          !event.altKey &&
+          !event.metaKey &&
+          (event.key === 'Backspace' || /^\p{L}$/u.test(event.key))))
     ) {
       return;
     }
@@ -638,6 +637,7 @@ export class InputHandler {
       return;
     }
 
+    this.recoverComposition();
     const textEdit = inputType === 'insertText' || inputType === 'insertReplacementText';
     if (textEdit && data && data === this.pendingCommit) {
       // This companion edit is already accounted for; a subsequent identical
@@ -737,13 +737,23 @@ export class InputHandler {
     if (editor?.value) editor.value = '';
   }
 
+  private recoverComposition(): void {
+    // Some editors do not emit compositionend after the composition empties
+    // or is interrupted. A regular edit/key starts a fresh input sequence.
+    this.interruptedComposition = false;
+    if (this.preedit === '') {
+      this.finalCompositionEdit = undefined;
+      this.setPreedit(undefined);
+    }
+  }
+
   private isCompositionEdit(event: InputEvent): boolean {
     return (
       event.isComposing ||
       event.inputType === 'insertCompositionText' ||
       event.inputType === 'insertFromComposition' ||
       event.inputType === 'deleteCompositionText' ||
-      (this.preedit !== undefined &&
+      (Boolean(this.preedit) &&
         ['insertReplacementText', 'deleteContentBackward', 'deleteContentForward'].includes(
           event.inputType
         ))
@@ -772,9 +782,12 @@ export class InputHandler {
         this.setPreedit(text);
         if (event.inputType === 'insertFromComposition') this.finalCompositionEdit = text;
       }
-    } else if (this.preedit === undefined && this.pendingCommit === undefined) {
-      // Non-cancellable Android edits must not leave stale context after a DEL.
-      this.clearEditor();
+    } else {
+      this.recoverComposition();
+      if (this.preedit === undefined && this.pendingCommit === undefined) {
+        // Non-cancellable Android edits must not leave stale context after a DEL.
+        this.clearEditor();
+      }
     }
   }
 
@@ -801,6 +814,7 @@ export class InputHandler {
 
   private handleCompositionEnd(event: CompositionEvent): void {
     if (this.isDisposed) return;
+    this.cleanupCompositionTextNodes();
     const data = this.finalCompositionEdit ?? event.data;
     this.finalCompositionEdit = undefined;
     this.setPreedit(undefined);
@@ -822,7 +836,6 @@ export class InputHandler {
       this.commitTimer = setTimeout(() => this.flushCommit(), 0);
     } else {
       this.flushCommit();
-      this.cleanupCompositionTextNodes();
     }
   }
 

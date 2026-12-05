@@ -562,9 +562,9 @@ export class Terminal implements ITerminalCore {
       // Start render loop
       this.startRenderLoop();
 
-      // On touch devices, wait for an intentional canvas tap before opening the keyboard.
-      if (window.matchMedia('(pointer: coarse)').matches) parent.focus({ preventScroll: true });
-      else this.focus();
+      // The parent is contenteditable too. On touch devices focus neither input
+      // automatically, so an unrelated tap cannot bring up the keyboard.
+      if (!window.matchMedia?.('(pointer: coarse)')?.matches) this.focus();
     } catch (error) {
       // Clean up on error
       this.isOpen = false;
@@ -841,13 +841,12 @@ export class Terminal implements ITerminalCore {
     if (view.hidden || !cursor) return;
     const { charWidth, charHeight } = this.renderer;
     view.style.setProperty('--ghostty-ime-wide-cell', `${2 * charWidth}px`);
-    const col = Math.min(cursor.x, this.cols - 1);
     const { fontFamily, fontSize, theme } = this.options;
     Object.assign(view.style, {
-      left: `${this.canvas.offsetLeft + col * charWidth}px`,
       top: `${this.canvas.offsetTop + y * charHeight}px`,
+      width: 'max-content',
       minWidth: `${charWidth}px`,
-      maxWidth: `${(this.cols - col) * charWidth}px`,
+      maxWidth: `${this.cols * charWidth}px`,
       height: `${charHeight}px`,
       lineHeight: `${charHeight}px`,
       fontFamily,
@@ -855,6 +854,11 @@ export class Terminal implements ITerminalCore {
       backgroundColor: theme.background ?? DEFAULT_THEME.background,
       color: theme.foreground ?? DEFAULT_THEME.foreground,
     });
+    // Keep the whole preedit visible at the right edge. Move it left by whole
+    // grid cells instead of clipping a wide glyph in the last column.
+    const cells = Math.max(1, Math.ceil(view.scrollWidth / charWidth));
+    const col = Math.min(cursor.x, Math.max(0, this.cols - cells));
+    view.style.left = `${this.canvas.offsetLeft + col * charWidth}px`;
   }
 
   /**

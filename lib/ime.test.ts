@@ -25,11 +25,11 @@ afterEach(() => {
   host.remove();
 });
 
-function composition(stage: 'start' | 'update' | 'end', data = '') {
+function composition(stage: 'start' | 'update' | 'end', data = '', target: HTMLElement = editor) {
   const event = new CompositionEvent(`composition${stage}`, { bubbles: true });
   // Happy DOM leaves data null even when set in the constructor init.
   Object.defineProperty(event, 'data', { value: data });
-  editor.dispatchEvent(event);
+  target.dispatchEvent(event);
 }
 
 function edit(type: string, data: string | null, value?: string, isComposing = false) {
@@ -196,6 +196,70 @@ describe('IME replay', () => {
     composition('end', '간');
     await tick();
     expect(received).toEqual(['한', '\t', '글', 'PASTE', '간', 'CLIPBOARD']);
+  });
+
+  test('the overlay shifts left on the last column instead of clipping wide text', async () => {
+    term.write('\x1b[1;40H');
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    composition('start');
+    preedit('간');
+    const cellWidth = Number.parseFloat(view.style.minWidth);
+    // Happy DOM does not calculate the rendered width of the wide glyph.
+    Object.defineProperty(view, 'scrollWidth', { value: 2 * cellWidth });
+    preedit('한');
+    expect(view.style.left).toBe(`${38 * cellWidth}px`);
+    expect(view.style.maxWidth).toBe(`${40 * cellWidth}px`);
+    expect(received).toEqual([]);
+  });
+
+  test('composition in the contenteditable parent removes its stray text nodes', async () => {
+    host.focus();
+    expect(document.activeElement).toBe(host);
+    composition('start', '', host);
+    composition('update', '간', host);
+    host.appendChild(document.createTextNode('간'));
+    composition('end', '간', host);
+    expect(Array.from(host.childNodes).some((node) => node.nodeType === Node.TEXT_NODE)).toBe(
+      false
+    );
+    await tick();
+    expect(received).toEqual(['간']);
+  });
+
+  test('native compositionend before ordinary blur commits to the same terminal', async () => {
+    composition('start');
+    preedit('한');
+    composition('end', '한');
+    term.blur();
+    await tick();
+    expect(received).toEqual(['한']);
+    expect(term.isComposing).toBe(false);
+  });
+
+  test('recovers after an empty or interrupted composition without compositionend', async () => {
+    composition('start');
+    preedit('ㄱ');
+    edit('deleteContentBackward', null, '', true);
+    expect(view.hidden).toBe(true);
+    expect(key('Backspace', 'Backspace')).toBe(false);
+    expect(term.isComposing).toBe(false);
+    composition('start');
+    preedit('간');
+    term.commitComposition();
+    edit('insertText', ' ');
+    editor.value = '다';
+    editor.dispatchEvent(
+      new InputEvent('input', {
+        inputType: 'insertCompositionText',
+        data: '다',
+        isComposing: true,
+        bubbles: true,
+      })
+    );
+    expect(view.textContent).toBe('다');
+    composition('end', '다');
+    await tick();
+    expect(received).toEqual(['\x7f', '간', ' ', '다']);
   });
 
   test('blur discards provisional text; disposal cancels a queued native commit', async () => {
