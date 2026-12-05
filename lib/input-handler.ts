@@ -8,9 +8,7 @@
  * - Encoding keys using Ghostty's KeyEncoder
  * - Emitting data for Terminal to send to PTY
  *
- * Limitations:
- * - Does not handle IME/composition events (CJK input) - to be added later
- * - Captures all keyboard input (preventDefault on everything)
+ * Native IME edits stay in the scratch textarea until committed.
  */
 
 import type { Ghostty } from './ghostty';
@@ -187,6 +185,8 @@ export class InputHandler {
   private keypressListener: ((e: KeyboardEvent) => void) | null = null;
   private pasteListener: ((e: ClipboardEvent) => void) | null = null;
   private beforeInputListener: ((e: InputEvent) => void) | null = null;
+  private inputListener: ((e: Event) => void) | null = null;
+  private blurListener: (() => void) | null = null;
   private compositionStartListener: ((e: CompositionEvent) => void) | null = null;
   private compositionUpdateListener: ((e: CompositionEvent) => void) | null = null;
   private compositionEndListener: ((e: CompositionEvent) => void) | null = null;
@@ -194,7 +194,12 @@ export class InputHandler {
   private mouseupListener: ((e: MouseEvent) => void) | null = null;
   private mousemoveListener: ((e: MouseEvent) => void) | null = null;
   private wheelListener: ((e: WheelEvent) => void) | null = null;
-  private isComposing = false;
+  private preedit: string | undefined;
+  private compositionRange = { start: 0, suffixLength: 0 };
+  private finalCompositionEdit: string | undefined;
+  private pendingCommit: string | undefined;
+  private commitTimer: ReturnType<typeof setTimeout> | undefined;
+  private interruptedComposition = false;
   private isDisposed = false;
   private mouseButtonsPressed = 0; // Track which buttons are pressed for motion reporting
   private lastKeyDownData: string | null = null;
@@ -231,7 +236,8 @@ export class InputHandler {
     getMode?: (mode: number) => boolean,
     onCopy?: () => boolean,
     inputElement?: HTMLElement,
-    mouseConfig?: MouseTrackingConfig
+    mouseConfig?: MouseTrackingConfig,
+    private readonly onPreedit?: (value: string) => void
   ) {
     this.encoder = ghostty.createKeyEncoder();
     this.container = container;
@@ -286,6 +292,15 @@ export class InputHandler {
     if (this.inputElement) {
       this.beforeInputListener = this.handleBeforeInput.bind(this);
       this.inputElement.addEventListener('beforeinput', this.beforeInputListener);
+      this.inputListener = (e) => this.handleInput(e as InputEvent);
+      this.inputElement.addEventListener('input', this.inputListener);
+      this.blurListener = () => {
+        // A native commit that preceded blur still belongs to this terminal.
+        // The remaining provisional text must never be carried to another pane.
+        this.flushCommit();
+        this.cancelComposition();
+      };
+      this.inputElement.addEventListener('blur', this.blurListener);
     }
 
     this.compositionStartListener = this.handleCompositionStart.bind(this);
@@ -363,10 +378,27 @@ export class InputHandler {
   private handleKeyDown(event: KeyboardEvent): void {
     if (this.isDisposed) return;
 
-    // Ignore keydown events during composition
-    // Note: Some browsers send keyCode 229 for all keys during composition
-    if (this.isComposing || event.isComposing || event.keyCode === 229) {
+    // Process-key events (229), including Enter and arrows that operate the
+    // candidate UI, belong to the native IME. Backspace may edit the preedit
+    // even when the keyboard doesn't mark that particular keydown as composing.
+    this.lastKeyDownData = null;
+    if (
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.key === 'Process' ||
+      (this.preedit !== undefined &&
+        (['Alt', 'AltGraph', 'Control', 'Meta', 'Shift'].includes(event.key) ||
+          (!event.ctrlKey &&
+            !event.altKey &&
+            !event.metaKey &&
+            (event.key === 'Backspace' || /^\p{L}$/u.test(event.key)))))
+    ) {
       return;
+    }
+    if (this.mapKeyCode(event.code) !== null || this.isPrintableCharacter(event)) {
+      this.lastCompositionData = null;
+      this.lastBeforeInputData = null;
+      this.commitComposition();
     }
 
     // Emit onKey event first (before any processing)
@@ -584,6 +616,7 @@ export class InputHandler {
       return;
     }
 
+    this.commitComposition();
     this.emitPasteData(text);
     this.recordPasteData(text, 'paste');
   }
@@ -595,12 +628,34 @@ export class InputHandler {
   private handleBeforeInput(event: InputEvent): void {
     if (this.isDisposed) return;
 
-    if (this.isComposing || event.isComposing) {
+    const { inputType } = event;
+    const data = event.data ?? '';
+    if (this.isCompositionEdit(event)) {
+      if (this.pendingCommit === undefined && !this.interruptedComposition) {
+        if (this.preedit === undefined) this.handleCompositionStart();
+        if (event.data !== null) this.setPreedit(data);
+      }
       return;
     }
 
-    const inputType = event.inputType;
-    const data = event.data ?? '';
+    const textEdit = inputType === 'insertText' || inputType === 'insertReplacementText';
+    if (textEdit && data && data === this.pendingCommit) {
+      // This companion edit is already accounted for; a subsequent identical
+      // insertText must not be mistaken for another copy of the commit.
+      event.preventDefault();
+      event.stopPropagation();
+      this.flushCommit();
+      this.lastCompositionData = null;
+      return;
+    }
+    if (inputType === 'insertText' && data && data === this.preedit) {
+      // Engines can also report the companion insert before compositionend.
+      event.preventDefault();
+      event.stopPropagation();
+      this.commitComposition();
+      return;
+    }
+    this.flushCommit();
     let output: string | null = null;
 
     switch (inputType) {
@@ -629,6 +684,7 @@ export class InputHandler {
         }
         event.preventDefault();
         event.stopPropagation();
+        this.commitComposition();
         this.emitPasteData(data);
         this.recordPasteData(data, 'beforeinput');
         return;
@@ -654,48 +710,156 @@ export class InputHandler {
 
     event.preventDefault();
     event.stopPropagation();
+    this.commitComposition();
+    this.clearEditor();
     this.onDataCallback(output);
-    if (data) {
-      this.recordBeforeInputData(data);
-    }
+    if (data) this.recordBeforeInputData(data);
   }
 
-  /**
-   * Handle compositionstart event
-   */
-  private handleCompositionStart(_event: CompositionEvent): void {
-    if (this.isDisposed) return;
-    this.isComposing = true;
+  private get editor(): HTMLTextAreaElement | undefined {
+    return this.inputElement?.tagName === 'TEXTAREA'
+      ? (this.inputElement as HTMLTextAreaElement)
+      : undefined;
   }
 
-  /**
-   * Handle compositionupdate event
-   */
-  private handleCompositionUpdate(_event: CompositionEvent): void {
-    if (this.isDisposed) return;
-    // We could track the current composition string here if we wanted to
-    // display it in a custom way, but for now we rely on the browser's
-    // input method editor UI.
+  get composing(): boolean {
+    return this.preedit !== undefined || this.pendingCommit !== undefined;
   }
 
-  /**
-   * Handle compositionend event
-   */
-  private handleCompositionEnd(event: CompositionEvent): void {
-    if (this.isDisposed) return;
-    this.isComposing = false;
+  private setPreedit(next: string | undefined): void {
+    if (this.preedit === next) return;
+    this.preedit = next;
+    this.onPreedit?.(next ?? '');
+  }
 
-    const data = event.data;
-    if (data && data.length > 0) {
-      if (this.shouldIgnoreCompositionEnd(data)) {
-        this.cleanupCompositionTextNodes();
+  private clearEditor(): void {
+    const editor = this.editor;
+    if (editor?.value) editor.value = '';
+  }
+
+  private isCompositionEdit(event: InputEvent): boolean {
+    return (
+      event.isComposing ||
+      event.inputType === 'insertCompositionText' ||
+      event.inputType === 'insertFromComposition' ||
+      event.inputType === 'deleteCompositionText' ||
+      (this.preedit !== undefined &&
+        ['insertReplacementText', 'deleteContentBackward', 'deleteContentForward'].includes(
+          event.inputType
+        ))
+    );
+  }
+
+  private handleInput(event: InputEvent): void {
+    if (this.isCompositionEdit(event)) {
+      if (this.interruptedComposition) {
+        this.clearEditor();
         return;
       }
-      this.onDataCallback(data);
-      this.recordCompositionData(data);
+      if (this.pendingCommit === undefined && this.preedit === undefined) {
+        // An input-only composition started after the DOM mutation; its scratch
+        // editor had no previous committed text to preserve.
+        this.handleCompositionStart();
+        this.compositionRange = { start: 0, suffixLength: 0 };
+      }
+      const { start, suffixLength } = this.compositionRange;
+      const value = this.editor?.value;
+      const text =
+        value?.slice(start, Math.max(start, value.length - suffixLength)) ?? event.data ?? '';
+      if (this.pendingCommit !== undefined) {
+        this.pendingCommit = text;
+      } else {
+        this.setPreedit(text);
+        if (event.inputType === 'insertFromComposition') this.finalCompositionEdit = text;
+      }
+    } else if (this.preedit === undefined && this.pendingCommit === undefined) {
+      // Non-cancellable Android edits must not leave stale context after a DEL.
+      this.clearEditor();
     }
+  }
 
-    this.cleanupCompositionTextNodes();
+  private handleCompositionStart(): void {
+    if (this.isDisposed) return;
+    // A new syllable can start in the same native event batch. Drain the old
+    // one without mutating the DOM range the browser is about to compose in.
+    this.flushCommit(false);
+    const editor = this.editor;
+    this.compositionRange = {
+      start: editor?.selectionStart ?? 0,
+      suffixLength: editor ? editor.value.length - editor.selectionEnd : 0,
+    };
+    this.lastBeforeInputData = null;
+    this.lastCompositionData = null;
+    this.interruptedComposition = false;
+    this.finalCompositionEdit = undefined;
+    this.setPreedit('');
+  }
+
+  private handleCompositionUpdate(event: CompositionEvent): void {
+    if (this.preedit !== undefined) this.setPreedit(event.data);
+  }
+
+  private handleCompositionEnd(event: CompositionEvent): void {
+    if (this.isDisposed) return;
+    const data = this.finalCompositionEdit ?? event.data;
+    this.finalCompositionEdit = undefined;
+    this.setPreedit(undefined);
+    if (this.interruptedComposition) {
+      this.interruptedComposition = false;
+      if (data) this.recordCompositionData(data);
+      this.clearEditor();
+      return;
+    }
+    if (data && this.shouldIgnoreCompositionEnd(data)) {
+      this.clearEditor();
+      return;
+    }
+    this.flushCommit(false);
+    this.pendingCommit = data;
+    if (this.editor) {
+      // Native input can still correct the DOM after compositionend. A following
+      // key, paste, blur or compositionstart drains this slot before it proceeds.
+      this.commitTimer = setTimeout(() => this.flushCommit(), 0);
+    } else {
+      this.flushCommit();
+      this.cleanupCompositionTextNodes();
+    }
+  }
+
+  private flushCommit(clearEditor = true): void {
+    if (this.pendingCommit === undefined) return;
+    clearTimeout(this.commitTimer);
+    this.commitTimer = undefined;
+    const data = this.pendingCommit;
+    this.pendingCommit = undefined;
+    if (clearEditor) this.clearEditor();
+    if (data) {
+      this.recordCompositionData(data);
+      this.onDataCallback(data);
+    }
+  }
+
+  /** Commit visible text synchronously before input from outside the IME. */
+  commitComposition(): void {
+    this.flushCommit();
+    if (this.preedit === undefined) return;
+    const data = this.preedit;
+    this.cancelComposition();
+    if (data) {
+      this.recordCompositionData(data);
+      this.onDataCallback(data);
+    }
+  }
+
+  cancelComposition(): void {
+    if (this.preedit !== undefined || this.pendingCommit !== undefined)
+      this.interruptedComposition = true;
+    clearTimeout(this.commitTimer);
+    this.commitTimer = undefined;
+    this.pendingCommit = undefined;
+    this.finalCompositionEdit = undefined;
+    this.setPreedit(undefined);
+    this.clearEditor();
   }
 
   /**
@@ -1054,10 +1218,13 @@ export class InputHandler {
       this.pasteListener = null;
     }
 
-    if (this.beforeInputListener && this.inputElement) {
-      this.inputElement.removeEventListener('beforeinput', this.beforeInputListener);
-      this.beforeInputListener = null;
+    if (this.inputElement) {
+      if (this.beforeInputListener)
+        this.inputElement.removeEventListener('beforeinput', this.beforeInputListener);
+      if (this.inputListener) this.inputElement.removeEventListener('input', this.inputListener);
+      if (this.blurListener) this.inputElement.removeEventListener('blur', this.blurListener);
     }
+    this.cancelComposition();
 
     if (this.compositionStartListener) {
       this.container.removeEventListener('compositionstart', this.compositionStartListener);
