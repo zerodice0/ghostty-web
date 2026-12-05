@@ -27,6 +27,10 @@ export interface ITerminalOptions {
   kittyPlacementLimit?: number;
   fontSize?: number; // Default: 15
   fontFamily?: string; // Default: 'monospace'
+  /** Multiplier for the measured line height. 1 uses the font's unexpanded cell. Default: 1.2. */
+  lineHeight?: number;
+  /** Minimum text contrast on its cell background (1–21); 1 disables adjustment. Default: 1. */
+  minimumContrastRatio?: number;
   allowTransparency?: boolean;
 
   // Phase 1 additions

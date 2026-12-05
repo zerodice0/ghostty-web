@@ -610,6 +610,7 @@ export class GhosttyTerminal {
         width: u8[cellOffset + 11],
         hyperlink_id: view.getUint16(cellOffset + 12, true),
         grapheme_len: u8[cellOffset + 14],
+        explicit_bg: u8[cellOffset + 15] === 1,
       });
     }
 
@@ -805,7 +806,8 @@ export class GhosttyTerminal {
       cell.flags = u8[offset + 10];
       cell.width = u8[offset + 11];
       cell.hyperlink_id = view.getUint16(offset + 12, true);
-      cell.grapheme_len = u8[offset + 14]; // grapheme_len is at byte 14
+      cell.grapheme_len = u8[offset + 14];
+      cell.explicit_bg = u8[offset + 15] === 1;
     }
   }
 

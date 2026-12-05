@@ -54,6 +54,8 @@ await init();
 
 const term = new Terminal({
   fontSize: 14,
+  lineHeight: 1.2,
+  minimumContrastRatio: 4.5,
   theme: {
     background: '#1a1b26',
     foreground: '#a9b1d6',
@@ -64,6 +66,11 @@ term.open(document.getElementById('terminal'));
 term.onData((data) => websocket.send(data));
 websocket.onmessage = (e) => term.write(e.data);
 ```
+
+`lineHeight` scales the measured row height (default `1.2`; set it to `1` for the unexpanded font metrics).
+`minimumContrastRatio` defaults to `1` (off) and accepts values from `1` to `21`. It adjusts text whose color
+misses the target against its cell background. Faint text has half the target; box drawing, blocks,
+and Powerline separators keep their original colors.
 
 To serve the WASM as a separate asset in Vite, import
 `@zerodice0/ghostty-web/ghostty-vt.wasm?url` and pass its URL to

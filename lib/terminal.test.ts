@@ -2540,6 +2540,65 @@ describe('Options Proxy handleOptionChange', () => {
     term.dispose();
   });
 
+  test('line height, font size and terminal resize preserve the DPR grid', async () => {
+    if (!container) return;
+
+    const originalDpr = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+    Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 2 });
+    const term = await createIsolatedTerminal({ fontSize: 15, cols: 40, rows: 24, lineHeight: 1 });
+    try {
+      term.open(container);
+      const canvas = container.querySelector('canvas')!;
+      const geometry = () => {
+        const metrics = term.renderer!.getMetrics();
+        expect(canvas.width).toBe(metrics.width * term.cols * 2);
+        expect(canvas.height).toBe(metrics.height * term.rows * 2);
+        return metrics;
+      };
+      const original = geometry();
+      term.options.lineHeight = 1.2;
+      const expanded = geometry();
+      expect(expanded.width).toBe(original.width);
+      expect(expanded.height).toBe(Math.round(original.height * 1.2 * 2) / 2);
+      expect(expanded.baseline - original.baseline).toBeCloseTo(
+        (expanded.height - original.height) / 2,
+        0
+      );
+      term.options.fontSize = 20;
+      expect(geometry().height).toBeGreaterThan(expanded.height);
+      term.resize(50, 30);
+      geometry();
+    } finally {
+      term.dispose();
+      if (originalDpr) Object.defineProperty(window, 'devicePixelRatio', originalDpr);
+      else Reflect.deleteProperty(window, 'devicePixelRatio');
+    }
+  });
+
+  test('WASM distinguishes explicit black from default backgrounds on screen and in scrollback', async () => {
+    if (!container) return;
+    const term = await createIsolatedTerminal({
+      cols: 8,
+      rows: 2,
+      theme: { background: '#101a21' },
+    });
+    try {
+      term.open(container);
+      term.write('a\x1b[48;2;0;0;0mb\x1b[0mc');
+      const check = (
+        line: NonNullable<ReturnType<NonNullable<Terminal['wasmTerm']>['getLine']>>
+      ) => {
+        expect(line.slice(0, 3).map((cell) => cell.explicit_bg)).toEqual([false, true, false]);
+        expect([line[1].bg_r, line[1].bg_g, line[1].bg_b]).toEqual([0, 0, 0]);
+      };
+      check(term.wasmTerm!.getLine(0)!);
+      term.write('\r\nsecond\r\nthird');
+      check(term.getScrollbackLine(0)!);
+    } finally {
+      term.dispose();
+    }
+  });
+
   test('changing fontFamily updates renderer', async () => {
     if (!container) return;
 
