@@ -2,6 +2,10 @@
 
 This package is derived from [Coder's ghostty-web](https://github.com/coder/ghostty-web) (MIT, copyright © 2025 Coder). Its full license is in [LICENSE](./LICENSE).
 
+## Ovis IME regression cases (MIT)
+
+The Safari and iPad event sequences in `lib/ime.test.ts` are adapted from [Ovis](https://github.com/devswha/herdr-web-ui), copyright (c) 2026 devswha. The permission and warranty terms are the same as in [LICENSE](./LICENSE).
+
 ## Ghostty (MIT)
 
 The WebAssembly binary contains [Ghostty v1.4.0](https://github.com/ghostty-org/ghostty/tree/v1.4.0) at commit `83fb95624b0439ee660c2679b43b38c8b63769cd`, with this fork's WebAssembly adapter patch applied to `libghostty-vt`.

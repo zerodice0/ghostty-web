@@ -34,7 +34,7 @@ import type {
 import { LinkDetector } from './link-detector';
 import { OSC8LinkProvider } from './providers/osc8-link-provider';
 import { UrlRegexProvider } from './providers/url-regex-provider';
-import { CanvasRenderer, DEFAULT_LINE_HEIGHT } from './renderer';
+import { CanvasRenderer, DEFAULT_LINE_HEIGHT, DEFAULT_THEME } from './renderer';
 import { SelectionManager } from './selection-manager';
 import {
   DEFAULT_KITTY_BITMAP_MEMORY_LIMIT,
@@ -73,6 +73,7 @@ export class Terminal implements ITerminalCore {
   public wasmTerm?: GhosttyTerminal; // Made public for link providers
   public renderer?: CanvasRenderer; // Made public for FitAddon
   private inputHandler?: InputHandler;
+  private compositionView?: HTMLSpanElement;
   private selectionManager?: SelectionManager;
   private canvas?: HTMLCanvasElement;
 
@@ -428,6 +429,22 @@ export class Terminal implements ITerminalCore {
       this.textarea.style.resize = 'none';
       parent.appendChild(this.textarea);
 
+      this.compositionView = document.createElement('span');
+      this.compositionView.className = 'ghostty-composition-view';
+      this.compositionView.setAttribute('aria-hidden', 'true');
+      this.compositionView.setAttribute('contenteditable', 'false');
+      this.compositionView.hidden = true;
+      Object.assign(this.compositionView.style, {
+        position: 'absolute',
+        pointerEvents: 'none',
+        userSelect: 'none',
+        overflow: 'hidden',
+        whiteSpace: 'pre',
+        // Keep the underline on the cell edge, clear of the Hangul final consonant.
+        boxShadow: 'inset 0 -1px currentColor',
+      });
+      parent.appendChild(this.compositionView);
+
       // Focus textarea on interaction - preventDefault before focus
       const textarea = this.textarea;
       // Desktop: mousedown
@@ -437,8 +454,9 @@ export class Terminal implements ITerminalCore {
       });
       // Mobile: touchend with preventDefault to suppress iOS caret
       this.canvas.addEventListener('touchend', (ev) => {
+        if (ev.target !== this.canvas) return;
         ev.preventDefault();
-        textarea.focus();
+        textarea.focus({ preventScroll: true });
       });
 
       // Create renderer
@@ -506,7 +524,8 @@ export class Terminal implements ITerminalCore {
           return this.copySelection();
         },
         this.textarea,
-        mouseConfig
+        mouseConfig,
+        (text) => this.showComposition(text)
       );
 
       // Create selection manager (pass textarea for context menu positioning)
@@ -554,8 +573,9 @@ export class Terminal implements ITerminalCore {
       // Start render loop
       this.startRenderLoop();
 
-      // Focus input (auto-focus so user can start typing immediately)
-      this.focus();
+      // The parent is contenteditable too. On touch devices focus neither input
+      // automatically, so an unrelated tap cannot bring up the keyboard.
+      if (!window.matchMedia?.('(pointer: coarse)')?.matches) this.focus();
     } catch (error) {
       // Clean up on error
       this.isOpen = false;
@@ -658,6 +678,7 @@ export class Terminal implements ITerminalCore {
       return;
     }
 
+    this.commitComposition();
     this.awaitingEcho = true;
 
     // Check if terminal has bracketed paste mode enabled
@@ -685,6 +706,7 @@ export class Terminal implements ITerminalCore {
     }
 
     if (wasUserInput) {
+      this.commitComposition();
       this.awaitingEcho = true;
       // Trigger onData event as if user typed it
       this.dataEmitter.fire(data);
@@ -752,6 +774,7 @@ export class Terminal implements ITerminalCore {
   reset(): void {
     this.assertOpen();
 
+    this.inputHandler?.cancelComposition();
     // Free old WASM terminal and create new one
     if (this.wasmTerm) {
       this.wasmTerm.free();
@@ -766,29 +789,80 @@ export class Terminal implements ITerminalCore {
     this.currentTitle = '';
   }
 
-  /**
-   * Focus terminal input
-   */
+  /** Focus the native input editor. */
   focus(): void {
-    if (this.isOpen && this.element) {
-      // Focus immediately for immediate keyboard/wheel event handling
-      this.element.focus();
-
-      // Also schedule a delayed focus as backup to ensure it sticks
-      // (some browsers may need this if DOM isn't fully settled)
-      setTimeout(() => {
-        this.element?.focus();
-      }, 0);
-    }
+    if (this.isOpen) this.textarea?.focus({ preventScroll: true });
   }
 
-  /**
-   * Blur terminal (remove focus)
-   */
+  /** Blur the native editor, discarding any remaining provisional text. */
   blur(): void {
-    if (this.isOpen && this.element) {
-      this.element.blur();
-    }
+    this.textarea?.blur();
+    this.element?.blur();
+  }
+
+  /** Whether native IME text is provisional or waiting for a final DOM edit. */
+  get isComposing(): boolean {
+    return this.inputHandler?.composing ?? false;
+  }
+
+  /** Finish IME input before an embedder sends a key through its own transport. */
+  commitComposition(): void {
+    this.inputHandler?.commitComposition();
+  }
+
+  private showComposition(text: string): void {
+    const view = this.compositionView;
+    if (!view) return;
+    const segments =
+      typeof Intl.Segmenter === 'function'
+        ? Array.from(new Intl.Segmenter().segment(text), (item) => item.segment)
+        : Array.from(text);
+    view.replaceChildren(
+      ...segments.map((part) => {
+        if (!/^[\u1100-\u115f\u3131-\u318e\uac00-\ud7a3]/u.test(part))
+          return document.createTextNode(part);
+        // Some terminal fonts give Hangul a one-cell advance even though its
+        // ink spans two cells. Match the terminal grid rather than that advance.
+        const glyph = document.createElement('span');
+        glyph.textContent = part;
+        Object.assign(glyph.style, {
+          display: 'inline-block',
+          width: 'var(--ghostty-ime-wide-cell)',
+          position: 'relative',
+          top: '-1px',
+        });
+        return glyph;
+      })
+    );
+    this.positionCompositionView();
+  }
+
+  private positionCompositionView(cursor = this.wasmTerm?.getCursor()): void {
+    const view = this.compositionView;
+    if (!view || !this.renderer || !this.canvas) return;
+    const y = (cursor?.y ?? this.rows) + Math.floor(this.viewportY);
+    view.hidden = !view.textContent || !cursor || y < 0 || y >= this.rows;
+    if (view.hidden || !cursor) return;
+    const { charWidth, charHeight } = this.renderer;
+    view.style.setProperty('--ghostty-ime-wide-cell', `${2 * charWidth}px`);
+    const { fontFamily, fontSize, theme } = this.options;
+    Object.assign(view.style, {
+      top: `${this.canvas.offsetTop + y * charHeight}px`,
+      width: 'max-content',
+      minWidth: `${charWidth}px`,
+      maxWidth: `${this.cols * charWidth}px`,
+      height: `${charHeight}px`,
+      lineHeight: `${charHeight}px`,
+      fontFamily,
+      fontSize: `${fontSize}px`,
+      backgroundColor: theme.background ?? DEFAULT_THEME.background,
+      color: theme.foreground ?? DEFAULT_THEME.foreground,
+    });
+    // Keep the whole preedit visible at the right edge. Move it left by whole
+    // grid cells instead of clipping a wide glyph in the last column.
+    const cells = Math.max(1, Math.ceil(view.scrollWidth / charWidth));
+    const col = Math.min(cursor.x, Math.max(0, this.cols - cells));
+    view.style.left = `${this.canvas.offsetLeft + col * charWidth}px`;
   }
 
   /**
@@ -1200,6 +1274,7 @@ export class Terminal implements ITerminalCore {
         // Check for cursor movement (Phase 2: onCursorMove event)
         // Note: getCursor() reads from already-updated render state (from render() above)
         const cursor = this.wasmTerm!.getCursor();
+        if (this.compositionView?.textContent) this.positionCompositionView(cursor);
         if (cursor.y !== this.lastCursorY) {
           this.lastCursorY = cursor.y;
           this.cursorMoveEmitter.fire();
@@ -1260,6 +1335,9 @@ export class Terminal implements ITerminalCore {
       this.canvas.parentNode.removeChild(this.canvas);
       this.canvas = undefined;
     }
+
+    this.compositionView?.remove();
+    this.compositionView = undefined;
 
     // Remove textarea from DOM
     if (this.textarea && this.textarea.parentNode) {

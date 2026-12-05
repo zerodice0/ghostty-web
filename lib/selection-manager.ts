@@ -351,9 +351,7 @@ export class SelectionManager {
    */
   focus(): void {
     const canvas = this.renderer.getCanvas();
-    if (canvas.parentElement) {
-      canvas.parentElement.focus();
-    }
+    (this.textarea ?? canvas.parentElement)?.focus({ preventScroll: true });
   }
 
   /**
@@ -436,11 +434,8 @@ export class SelectionManager {
       if (e.button === 0) {
         // Left click only
 
-        // CRITICAL: Focus the terminal so it can receive keyboard input
-        // The canvas doesn't have tabindex, but the parent container does
-        if (canvas.parentElement) {
-          canvas.parentElement.focus();
-        }
+        // Keep focus in the native IME editor after clicking the canvas.
+        this.focus();
 
         const cell = this.pixelToCell(e.offsetX, e.offsetY);
 

@@ -81,6 +81,12 @@ To serve the WASM as a separate asset in Vite, import
 
 For a comprehensive client <-> server example, refer to the [upstream demo](https://github.com/coder/ghostty-web/blob/main/demo/index.html).
 
+## IME input
+
+The native textarea receives composition events. Provisional text appears over the terminal cursor and is never sent to the PTY until committed. Native IME keys (such as candidate-selection Enter or a Backspace inside a composition) stay in the editor. A terminal key, `input(data, true)`, or `paste()` commits any visible composition before sending its own data. Embedders sending keys through a separate transport can call `commitComposition()` before queuing the key.
+
+Ordinary blur sends a native commit if the browser ended composition before blur; otherwise unfinished text is discarded. When switching panes, dispose of the old terminal before moving editor focus so the browser cannot commit unfinished text to the old pane on blur. Disposing or resetting drops any IME state that has not yet been sent. Normal composition events are supported; Safari's composition-free Hangul replacement sequences are deferred.
+
 ## Development
 
 ghostty-web builds the `libghostty-vt` WASM target from the Ghostty v1.4.0 submodule. A [compatibility patch](./patches/ghostty-wasm-api.patch) exposes the packed cell layout used by the Web renderer. Use the WASM file built alongside the library; the upstream WASM artifact exposes a different terminal and rendering API.
