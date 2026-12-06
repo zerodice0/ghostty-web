@@ -445,18 +445,15 @@ export class Terminal implements ITerminalCore {
       });
       parent.appendChild(this.compositionView);
 
-      // Focus textarea on interaction - preventDefault before focus
       const textarea = this.textarea;
-      // Desktop: mousedown
       this.canvas.addEventListener('mousedown', (ev) => {
         ev.preventDefault();
         textarea.focus();
       });
-      // Mobile: touchend with preventDefault to suppress iOS caret
+      // Suppress the iOS caret in the contenteditable host and compatibility
+      // mouse events, but leave touch keyboard activation to the embedder.
       this.canvas.addEventListener('touchend', (ev) => {
-        if (ev.target !== this.canvas) return;
-        ev.preventDefault();
-        textarea.focus({ preventScroll: true });
+        if (ev.target === this.canvas && ev.cancelable) ev.preventDefault();
       });
 
       // Create renderer

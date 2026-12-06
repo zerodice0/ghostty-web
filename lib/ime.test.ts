@@ -312,7 +312,7 @@ describe('IME replay', () => {
   });
 });
 
-test('only a touch that targets the canvas focuses the native editor', async () => {
+test('canvas touch cancels the default without native focus; mousedown still focuses', async () => {
   const canvas = host.querySelector('canvas')!;
   const keybarButton = document.createElement('button');
   const canvasChild = document.createElement('span');
@@ -330,6 +330,9 @@ test('only a touch that targets the canvas focuses the native editor', async () 
     const event = new Event('touchend', { bubbles: true, cancelable: true });
     canvas.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(keybarButton);
+
+    canvas.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
     expect(document.activeElement).toBe(editor);
   } finally {
     keybarButton.remove();

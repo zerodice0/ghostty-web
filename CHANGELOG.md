@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beardr.3
+
+### Bug Fixes
+
+- Stopped focusing the native terminal editor when a touch ends on the canvas. Applications can open the on-screen keyboard explicitly; mouse focus is unchanged.
+
 ## [0.4.0](https://github.com/coder/ghostty-web/compare/v0.3.0...v0.4.0) (2025-12-09)
 
 ### Features
