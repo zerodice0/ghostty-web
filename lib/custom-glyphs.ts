@@ -342,7 +342,7 @@ export function drawCustomGlyph(
 }
 
 // Each color page is immutable once created so the browser can reuse its texture.
-// Cap total memory and draw excess colors directly rather than churning pages.
+// Cap memory and rate-limit eviction so a rainbow of colors cannot churn pages.
 const ATLAS_COLUMNS = 16;
 const ATLAS_GLYPH_COUNT = 164;
 const ATLAS_ROWS = Math.ceil(ATLAS_GLYPH_COUNT / ATLAS_COLUMNS);
@@ -351,6 +351,8 @@ const ATLAS_MAX_PAGES = 4;
 
 export class CustomGlyphAtlas {
   private readonly pages = new Map<string, HTMLCanvasElement>();
+  private lastColor?: string;
+  private nextEviction = 0;
 
   constructor(
     private readonly width: number,
@@ -369,11 +371,15 @@ export class CustomGlyphAtlas {
     if (!page) {
       const width = ATLAS_COLUMNS * this.width;
       const height = ATLAS_ROWS * this.height;
-      if (
-        this.pages.size >= ATLAS_MAX_PAGES ||
-        (this.pages.size + 1) * width * height * 4 > ATLAS_BYTES
-      ) {
-        return false;
+      const capacity = Math.min(ATLAS_MAX_PAGES, Math.floor(ATLAS_BYTES / (width * height * 4)));
+      if (!capacity) return false;
+      if (this.pages.size >= capacity) {
+        const now = performance.now();
+        if (now < this.nextEviction) return false;
+        const [oldColor, oldPage] = this.pages.entries().next().value!;
+        this.pages.delete(oldColor);
+        oldPage.width = oldPage.height = 0;
+        this.nextEviction = now + 250;
       }
       page = ctx.canvas.ownerDocument.createElement('canvas');
       page.width = width;
@@ -394,7 +400,11 @@ export class CustomGlyphAtlas {
         );
       }
       this.pages.set(color, page);
+    } else if (color !== this.lastColor) {
+      this.pages.delete(color);
+      this.pages.set(color, page);
     }
+    this.lastColor = color;
     const i = codepoint >= 0xe0b0 ? codepoint - 0xe0b0 + 160 : codepoint - 0x2500;
     ctx.drawImage(
       page,
@@ -413,5 +423,7 @@ export class CustomGlyphAtlas {
   clear(): void {
     for (const page of this.pages.values()) page.width = page.height = 0;
     this.pages.clear();
+    this.lastColor = undefined;
+    this.nextEviction = 0;
   }
 }

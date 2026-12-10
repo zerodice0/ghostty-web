@@ -45,7 +45,7 @@ export interface IRenderable {
     GraphicsReader,
     'prepare' | 'getPlacements' | 'getPixels' | 'getMaxDimension' | 'rememberBitmapFailure'
   > &
-    Partial<Pick<GraphicsReader, 'getStorageGeneration' | 'getImageGeneration'>>;
+    Partial<Pick<GraphicsReader, 'getStorageGeneration' | 'getImageGeneration' | 'setCellSize'>>;
   /**
    * Get the full grapheme string for a cell at (row, col).
    * For cells with grapheme_len > 0, this returns all codepoints combined.
@@ -167,6 +167,7 @@ export class CanvasRenderer {
   private cursorStyleChanged = false;
   private lastScrollbarOpacity = 0;
   private lastScrollbackLength = 0;
+  private readonly scrollbarThumb?: HTMLDivElement;
   private needsRedraw = true;
   private graphicPlacements?: readonly GraphicsPlacement[];
   private previousGraphics?: IRenderable['graphics'];
@@ -207,13 +208,36 @@ export class CanvasRenderer {
     endY: number;
   } | null = null;
 
-  constructor(canvas: HTMLCanvasElement, options: RendererOptions = {}) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    options: RendererOptions = {},
+    private readonly scrollbarOverlay?: HTMLElement
+  ) {
     this.canvas = canvas;
     const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) {
       throw new Error('Failed to get 2D rendering context');
     }
     this.ctx = ctx;
+    if (scrollbarOverlay) {
+      scrollbarOverlay.setAttribute('aria-hidden', 'true');
+      Object.assign(scrollbarOverlay.style, {
+        position: 'absolute',
+        bottom: '0',
+        right: '0',
+        width: '14px',
+        maxWidth: '100%',
+        pointerEvents: 'none',
+        display: 'none',
+      });
+      this.scrollbarThumb = canvas.ownerDocument.createElement('div');
+      Object.assign(this.scrollbarThumb.style, {
+        position: 'absolute',
+        width: '8px',
+        right: '4px',
+      });
+      scrollbarOverlay.append(this.scrollbarThumb);
+    }
 
     // Apply options
     this.fontSize = options.fontSize ?? 15;
@@ -346,7 +370,7 @@ export class CanvasRenderer {
   /**
    * Resize canvas to fit terminal dimensions
    */
-  public resize(cols: number, rows: number, graphics?: GraphicsReader): void {
+  public resize(cols: number, rows: number, graphics?: IRenderable['graphics']): void {
     const pixelWidth = cols * this.cellWidthPx;
     const pixelHeight = rows * this.cellHeightPx;
     const cssWidth = pixelWidth / this.devicePixelRatio;
@@ -355,6 +379,9 @@ export class CanvasRenderer {
     // Set CSS size (what user sees)
     this.canvas.style.width = `${cssWidth}px`;
     this.canvas.style.height = `${cssHeight}px`;
+    const overlay = this.scrollbarOverlay;
+    if (overlay?.parentElement) overlay.parentElement.style.width = `${cssWidth}px`;
+    if (overlay) overlay.style.height = `${cssHeight}px`;
 
     // Set actual canvas size (scaled for DPI)
     this.canvas.width = pixelWidth;
@@ -420,10 +447,12 @@ export class CanvasRenderer {
       this.previousGraphics = buffer.graphics;
     }
     const opacity = scrollbackLength > 0 ? scrollbarOpacity : 0;
+    const scrollbackChanged = scrollbackLength !== this.lastScrollbackLength;
     const scrollbarChanged =
-      opacity !== this.lastScrollbarOpacity ||
-      (opacity > 0 && scrollbackLength !== this.lastScrollbackLength);
-    if ((hasImages && this.retryGraphicBitmaps) || scrollbarChanged) forceAll = true;
+      opacity !== this.lastScrollbarOpacity || (opacity > 0 && scrollbackChanged);
+    if ((hasImages && this.retryGraphicBitmaps) || (!this.scrollbarOverlay && scrollbarChanged)) {
+      forceAll = true;
+    }
     this.retryGraphicBitmaps = false;
     this.lastScrollbarOpacity = opacity;
     this.lastScrollbackLength = scrollbackLength;
@@ -446,7 +475,7 @@ export class CanvasRenderer {
       this.canvas.height !== dims.rows * this.cellHeightPx;
 
     if (needsResize) {
-      this.resize(dims.cols, dims.rows);
+      this.resize(dims.cols, dims.rows, buffer.graphics);
       forceAll = true; // Force full render after resize
     }
 
@@ -543,23 +572,24 @@ export class CanvasRenderer {
       this.previousHoveredLinkRange = this.hoveredLinkRange;
     }
 
-    // Determine which rows need rendering.
-    // We also include adjacent rows (above and below) for each dirty row to handle
-    // glyph overflow - tall glyphs like Devanagari vowel signs can extend into
-    // adjacent rows' visual space.
+    // Native dirtiness while scrolled can rotate a full history buffer even
+    // when its length is unchanged. Repaint that view, but not during idle fades.
+    if (viewportY > 0 && !forceAll) {
+      forceAll = scrollbackChanged;
+      for (let y = 0; y < dims.rows && !forceAll; y++) forceAll = buffer.isRowDirty(y);
+    }
+
+    // Include adjacent rows to handle glyph overflow.
     const rowsToRender = new Set<number>();
     for (let y = 0; y < dims.rows; y++) {
-      // When scrolled, always force render all lines since we're showing scrollback
       const needsRender =
-        viewportY > 0
-          ? true
-          : forceAll ||
-            buffer.isRowDirty(y) ||
-            selectionRows.has(y) ||
-            hyperlinkRows.has(y) ||
-            (cursorChanged &&
-              ((drawCursor && y === cursor.y) ||
-                (this.lastCursorDrawn && y === this.lastCursorPosition.y)));
+        forceAll ||
+        (viewportY === 0 && buffer.isRowDirty(y)) ||
+        selectionRows.has(y) ||
+        hyperlinkRows.has(y) ||
+        (cursorChanged &&
+          ((drawCursor && y === cursor.y) ||
+            (this.lastCursorDrawn && y === this.lastCursorPosition.y)));
 
       if (needsRender) {
         rowsToRender.add(y);
@@ -615,8 +645,10 @@ export class CanvasRenderer {
     }
     this.lastCursorDrawn = drawCursor;
 
-    // Render scrollbar if scrolled or scrollback exists (with opacity for fade effect)
-    if (opacity > 0 && rowsToRender.size) {
+    if (this.scrollbarOverlay) {
+      if (scrollbarChanged || forceAll)
+        this.updateScrollbar(viewportY, scrollbackLength, dims.rows, opacity);
+    } else if (opacity > 0 && rowsToRender.size) {
       this.renderScrollbar(viewportY, scrollbackLength, dims.rows, opacity);
     }
 
@@ -1030,12 +1062,15 @@ export class CanvasRenderer {
           const line = getLine(y);
           if (line?.[x]) {
             this.ctx.save();
-            this.ctx.beginPath();
-            this.ctx.rect(cursorX, cursorY, this.metrics.width, this.metrics.height);
-            this.ctx.clip();
-            this.renderCellText(line[x], x, y, this.theme.cursorAccent);
-            this.ctx.restore();
-            this.fillStyle = this.activeFont = undefined;
+            try {
+              this.ctx.beginPath();
+              this.ctx.rect(cursorX, cursorY, this.metrics.width, this.metrics.height);
+              this.ctx.clip();
+              this.renderCellText(line[x], x, y, this.theme.cursorAccent);
+            } finally {
+              this.ctx.restore();
+              this.fillStyle = this.activeFont = undefined;
+            }
           }
         }
         break;
@@ -1088,7 +1123,7 @@ export class CanvasRenderer {
    */
   public setTheme(theme: ITheme): void {
     this.theme = { ...DEFAULT_THEME, ...theme };
-
+    this.customGlyphAtlas?.clear();
     this.updateThemeColors();
     this.needsRedraw = true;
   }
@@ -1147,6 +1182,24 @@ export class CanvasRenderer {
   /**
    * Get current font metrics
    */
+
+  private updateScrollbar(viewportY: number, history: number, rows: number, opacity: number): void {
+    const overlay = this.scrollbarOverlay!;
+    overlay.style.display = opacity > 0 ? '' : 'none';
+    if (opacity <= 0) return;
+    const trackHeight = this.canvas.height / this.devicePixelRatio - 8;
+    const thumbHeight = Math.max(20, (rows / (history + rows)) * trackHeight);
+    const thumbY = 4 + (trackHeight - thumbHeight) * (1 - viewportY / history);
+    overlay.style.backgroundColor = this.theme.background;
+    overlay.style.backgroundImage = `linear-gradient(rgba(128,128,128,${0.1 * opacity}), rgba(128,128,128,${0.1 * opacity}))`;
+    overlay.style.backgroundSize = `8px ${Math.max(0, trackHeight)}px`;
+    overlay.style.backgroundPosition = 'right 4px top 4px';
+    overlay.style.backgroundRepeat = 'no-repeat';
+    const thumb = this.scrollbarThumb!;
+    thumb.style.height = `${thumbHeight}px`;
+    thumb.style.top = `${thumbY}px`;
+    thumb.style.backgroundColor = `rgba(128,128,128,${(viewportY > 0 ? 0.5 : 0.3) * opacity})`;
+  }
 
   /**
    * Render scrollbar (Phase 2)
@@ -1279,9 +1332,14 @@ export class CanvasRenderer {
     return this.metrics.height;
   }
 
-  /**
-   * Clear entire canvas
-   */
+  /** Request a complete repaint after an interrupted render. */
+  public invalidate(): void {
+    this.needsRedraw = true;
+    this.fillStyle = this.activeFont = undefined;
+    this.ctx.globalAlpha = 1;
+  }
+
+  /** Clear entire canvas. */
   public clear(): void {
     // clearRect first because fillRect composites rather than replaces,
     // so transparent/translucent backgrounds wouldn't clear previous content.

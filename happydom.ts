@@ -18,10 +18,13 @@ GlobalRegistrator.register();
 // Happy DOM doesn't provide canvas rendering APIs, so we mock them for testing.
 // This provides enough functionality for terminal tests to run without actual rendering.
 const originalGetContext = HTMLCanvasElement.prototype.getContext;
+const contexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
 HTMLCanvasElement.prototype.getContext = function (contextType: string, options?: any) {
   if (contextType === '2d') {
-    // Return a minimal mock of CanvasRenderingContext2D
-    return {
+    const existing = contexts.get(this);
+    if (existing) return existing;
+    // Return a minimal mock of CanvasRenderingContext2D.
+    const context = {
       canvas: this,
       fillStyle: '#000000',
       strokeStyle: '#000000',
@@ -90,7 +93,9 @@ HTMLCanvasElement.prototype.getContext = function (contextType: string, options?
         width,
         height,
       }),
-    } as any;
+    } as unknown as CanvasRenderingContext2D;
+    contexts.set(this, context);
+    return context;
   }
   return originalGetContext.call(this, contextType, options);
 };

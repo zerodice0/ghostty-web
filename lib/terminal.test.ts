@@ -71,6 +71,15 @@ function spyOnRendererRender(term: Terminal): {
   };
 }
 
+function expectEchoRender(
+  term: Terminal,
+  renderArgs: Array<Parameters<NonNullable<Terminal['renderer']>['render']>>
+): void {
+  expect(renderArgs).toHaveLength(1);
+  expect(renderArgs[0][0]).toBe(term.wasmTerm);
+  expect(renderArgs[0][1]).toBe(false);
+}
+
 describe('Terminal', () => {
   let container: HTMLElement;
 
@@ -3089,30 +3098,227 @@ describe('Write Behavior', () => {
 // ============================================================================
 
 describe('Frame scheduling', () => {
-  test('draws only once for echo writes, output, resize, and a font change before a frame', async () => {
-    if (typeof document === 'undefined') return;
+  test('coalesces ordinary writes before the next frame', async () => {
     const container = document.createElement('div');
-    document.body.appendChild(container);
+    const term = await createIsolatedTerminal();
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+    try {
+      term.write('x');
+      term.write('y');
+      expect(renderArgs).toHaveLength(0);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      expect(renderArgs).toHaveLength(1);
+      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe('xy');
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('repaints text synchronously after resizing the canvas or changing the font', async () => {
+    const container = document.createElement('div');
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    term.open(container);
+    const ctx = container.querySelector('canvas')!.getContext('2d')!;
+    const text = spyOn(ctx, 'fillText');
+    try {
+      term.write('X');
+      term.resize(90, 25);
+      expect(text.mock.calls.some(([value]) => value === 'X')).toBe(true);
+      text.mockClear();
+      term.options.fontSize = term.options.fontSize + 2;
+      expect(text.mock.calls.some(([value]) => value === 'X')).toBe(true);
+    } finally {
+      text.mockRestore();
+      term.dispose();
+    }
+  });
+
+  test('reports a render exception and repaints on the next frame', async () => {
+    const term = await createIsolatedTerminal();
+    term.open(document.createElement('div'));
+    const render = spyOn(term.renderer!, 'render');
+    const log = spyOn(console, 'error').mockImplementation(() => {});
+    const error = new Error('external graphics source failed');
+    render.mockImplementationOnce(() => {
+      throw error;
+    });
+    try {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      expect(log).toHaveBeenCalledWith('Terminal render failed:', error);
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      expect(render.mock.calls.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      render.mockRestore();
+      log.mockRestore();
+      term.dispose();
+    }
+  });
+});
+
+// ==========================================================================
+// xterm.js Compatibility: Echo Latency Optimization
+// ==========================================================================
+
+describe('Echo Latency Optimization', () => {
+  let container: HTMLElement | null = null;
+
+  beforeEach(async () => {
+    if (typeof document !== 'undefined') {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+    }
+  });
+
+  afterEach(() => {
+    if (container && container.parentNode) {
+      container.parentNode.removeChild(container);
+      container = null;
+    }
+  });
+
+  test('renders synchronously for the first write after user input', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+
+    try {
+      term.input('x', true);
+      expect(renderArgs).toHaveLength(0);
+
+      term.write('x');
+      expectEchoRender(term, renderArgs);
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('does not synchronously render subsequent output without another user input', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+
+    try {
+      term.input('x', true);
+      term.write('x');
+      expectEchoRender(term, renderArgs);
+
+      term.write('bulk output');
+      expect(renderArgs).toHaveLength(1);
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('does not synchronously render after programmatic input', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+
+    try {
+      term.input('x', false);
+      expect(renderArgs).toHaveLength(0);
+
+      term.write('x');
+      expect(renderArgs).toHaveLength(0);
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('renders synchronously for the first write after paste', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+
+    try {
+      term.paste('hello');
+      expect(renderArgs).toHaveLength(0);
+
+      term.write('hello');
+      expectEchoRender(term, renderArgs);
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('does not mark echo when stdin is disabled', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24, disableStdin: true });
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+
+    try {
+      term.input('x', true);
+      term.paste('hello');
+      term.write('xhello');
+
+      expect(renderArgs).toHaveLength(0);
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('renders synchronously for the first write after keyboard input', async () => {
+    if (!container) return;
+
+    const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
+    term.open(container);
+    const { renderArgs, restore } = spyOnRendererRender(term);
+    const receivedData: string[] = [];
+    term.onData((data) => receivedData.push(data));
+
+    try {
+      const keyEvent = new KeyboardEvent('keydown', {
+        key: 'a',
+        code: 'KeyA',
+        keyCode: 65,
+        bubbles: true,
+        cancelable: true,
+      });
+      container.dispatchEvent(keyEvent);
+
+      expect(receivedData.length).toBeGreaterThan(0);
+      term.write('a');
+      expectEchoRender(term, renderArgs);
+    } finally {
+      restore();
+      term.dispose();
+    }
+  });
+
+  test('marks echo before firing synchronous onData listeners', async () => {
+    if (!container) return;
+
     const term = await createIsolatedTerminal({ cols: 80, rows: 24 });
     term.open(container);
     term.onData((data) => term.write(data));
     const { renderArgs, restore } = spyOnRendererRender(term);
 
     try {
-      term.input('x', true);
-      term.paste('y');
-      term.write('z');
-      term.resize(90, 25);
-      term.options.fontSize = 15;
-      expect(renderArgs).toHaveLength(0);
-      await new Promise((resolve) => requestAnimationFrame(resolve));
+      term.input('z', true);
+      expectEchoRender(term, renderArgs);
+
+      term.write('bulk output');
       expect(renderArgs).toHaveLength(1);
-      expect(renderArgs[0][0]).toBe(term.wasmTerm);
-      expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe('xyz');
     } finally {
       restore();
       term.dispose();
-      container.remove();
     }
   });
 });

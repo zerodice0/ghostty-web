@@ -211,8 +211,13 @@ describe('custom glyph atlas', () => {
     for (const color of ['#111111', '#222222', '#333333']) {
       expect(atlas.draw(ctx, 0x2500, 0, 0, color)).toBe(true);
     }
-    expect(atlas.draw(ctx, 0x2500, 0, 0, '#444444')).toBe(false);
-    expect(blit).toHaveBeenCalledTimes(5);
+    const oldest = blit.mock.calls[2][0] as HTMLCanvasElement;
+    expect(atlas.draw(ctx, 0x2500, 0, 0, '#000000')).toBe(true);
+    expect(atlas.draw(ctx, 0x2500, 0, 0, '#444444')).toBe(true);
+    expect(oldest.width).toBe(0);
+    expect(page.width).toBeGreaterThan(0);
+    expect(atlas.draw(ctx, 0x2500, 0, 0, '#555555')).toBe(false);
+    expect(blit).toHaveBeenCalledTimes(7);
 
     atlas.clear();
     expect(page.width).toBe(0);

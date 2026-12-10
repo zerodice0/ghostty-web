@@ -145,12 +145,12 @@ describe('Kitty graphics', () => {
       const list = term.graphics.getPlacements(1);
       renderer.render(term, false, 1.75, term);
       expect(term.graphics.getPlacements(1)).toBe(list);
-      expect(draw.mock.calls[1]?.slice(5)).toEqual([4 * width, 0, width, height]);
+      expect(draw).toHaveBeenCalledTimes(1); // A stationary, clean viewport need not composite again.
       term.write('\r\n');
       renderer.render(term, true, 1.75, term);
-      expect(draw).toHaveBeenCalledTimes(2);
+      expect(draw).toHaveBeenCalledTimes(1);
       renderer.render(term, true, 2, term);
-      expect(draw.mock.calls[2]?.slice(5)).toEqual([4 * width, 0, width, height]);
+      expect(draw.mock.calls[1]?.slice(5)).toEqual([4 * width, 0, width, height]);
     } finally {
       draw.mockRestore();
     }

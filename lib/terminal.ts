@@ -76,6 +76,7 @@ export class Terminal implements ITerminalCore {
   private compositionView?: HTMLSpanElement;
   private selectionManager?: SelectionManager;
   private canvas?: HTMLCanvasElement;
+  private scrollbarAnchor?: HTMLDivElement;
 
   // Link detection system
   private linkDetector?: LinkDetector;
@@ -109,6 +110,7 @@ export class Terminal implements ITerminalCore {
   private isDisposed = false;
   private animationFrameId?: number;
   private writeQueue: Uint8Array[] = [];
+  private awaitingEcho = false;
 
   // Addons
   private addons: ITerminalAddon[] = [];
@@ -268,8 +270,8 @@ export class Terminal implements ITerminalCore {
     // Resize canvas to match new font metrics
     this.renderer.resize(this.cols, this.rows, this.wasmTerm.graphics);
 
-    // The resize invalidates the canvas. Deliver any mode 2048 report now;
-    // the render loop will draw the resized canvas in the next frame.
+    // ResizeObserver can run after rAF but before paint. Refill the canvas now.
+    this.renderNow(true);
     this.processTerminalResponses();
   }
 
@@ -402,7 +404,16 @@ export class Terminal implements ITerminalCore {
       this.canvas.style.display = 'block';
       this.canvas.style.cursor = 'text';
 
-      parent.appendChild(this.canvas);
+      // Put the scrollbar over the canvas without dirtying terminal pixels when it fades.
+      this.scrollbarAnchor = document.createElement('div');
+      Object.assign(this.scrollbarAnchor.style, {
+        position: 'relative',
+        height: '0',
+        pointerEvents: 'none',
+      });
+      const scrollbar = document.createElement('div');
+      this.scrollbarAnchor.appendChild(scrollbar);
+      parent.append(this.canvas, this.scrollbarAnchor);
 
       // Create hidden textarea for keyboard input (must be inside parent for event bubbling)
       this.textarea = document.createElement('textarea');
@@ -455,16 +466,20 @@ export class Terminal implements ITerminalCore {
       });
 
       // Create renderer
-      this.renderer = new CanvasRenderer(this.canvas, {
-        fontSize: this.options.fontSize,
-        fontFamily: this.options.fontFamily,
-        lineHeight: this.options.lineHeight,
-        minimumContrastRatio: this.options.minimumContrastRatio,
-        cursorStyle: this.options.cursorStyle,
-        cursorBlink: this.options.cursorBlink,
-        theme: this.options.theme,
-        kittyBitmapMemoryLimit: this.options.kittyBitmapMemoryLimit,
-      });
+      this.renderer = new CanvasRenderer(
+        this.canvas,
+        {
+          fontSize: this.options.fontSize,
+          fontFamily: this.options.fontFamily,
+          lineHeight: this.options.lineHeight,
+          minimumContrastRatio: this.options.minimumContrastRatio,
+          cursorStyle: this.options.cursorStyle,
+          cursorBlink: this.options.cursorBlink,
+          theme: this.options.theme,
+          kittyBitmapMemoryLimit: this.options.kittyBitmapMemoryLimit,
+        },
+        scrollbar
+      );
 
       // Size canvas to terminal dimensions (use renderer.resize for proper DPI scaling)
       this.renderer.resize(this.cols, this.rows, this.wasmTerm.graphics);
@@ -498,6 +513,7 @@ export class Terminal implements ITerminalCore {
           // Clear selection when user types
           this.selectionManager?.clearSelection();
           // Input handler fires data events
+          this.awaitingEcho = true;
           this.dataEmitter.fire(data);
         },
         () => {
@@ -633,7 +649,11 @@ export class Terminal implements ITerminalCore {
       requestAnimationFrame(callback);
     }
 
-    // Render will happen on next animation frame
+    // Preserve immediate echo for the first write following user input.
+    if (this.awaitingEcho) {
+      this.awaitingEcho = false;
+      this.renderNow(false);
+    }
   }
 
   /**
@@ -664,6 +684,7 @@ export class Terminal implements ITerminalCore {
     }
 
     this.commitComposition();
+    this.awaitingEcho = true;
 
     // Check if terminal has bracketed paste mode enabled
     if (this.wasmTerm!.hasBracketedPaste()) {
@@ -691,6 +712,7 @@ export class Terminal implements ITerminalCore {
 
     if (wasUserInput) {
       this.commitComposition();
+      this.awaitingEcho = true;
       // Trigger onData event as if user typed it
       this.dataEmitter.fire(data);
     } else {
@@ -722,6 +744,9 @@ export class Terminal implements ITerminalCore {
 
       // Fire resize event
       this.resizeEmitter.fire({ cols, rows });
+
+      // Do not leave the resized canvas blank until the next rAF.
+      this.renderNow(true);
     } catch (e) {
       console.error('Terminal resize failed:', e);
     }
@@ -1230,34 +1255,36 @@ export class Terminal implements ITerminalCore {
     }
   }
 
+  private renderNow(forceAll: boolean): boolean {
+    if (!this.renderer || !this.wasmTerm) return false;
+    try {
+      this.renderer.render(this.wasmTerm, forceAll, this.viewportY, this, this.scrollbarOpacity);
+      return true;
+    } catch (error) {
+      // A failed composition can leave only part of the canvas repainted.
+      this.renderer.invalidate();
+      console.error('Terminal render failed:', error);
+      return false;
+    }
+  }
+
   /**
    * Start the render loop
    */
   private startRenderLoop(): void {
     if (this.animationFrameId) return; // already running
     const loop = () => {
-      if (!this.isDisposed && this.isOpen) {
-        // Render using WASM's native dirty tracking
-        // The render() method:
-        // 1. Calls update() once to sync state and check dirty flags
-        // 2. Only redraws dirty rows when forceAll=false
-        // 3. Always calls clearDirty() at the end
-        this.renderer!.render(this.wasmTerm!, false, this.viewportY, this, this.scrollbarOpacity);
-
-        // Check for cursor movement (Phase 2: onCursorMove event)
-        // Note: getCursor() reads from already-updated render state (from render() above)
+      if (this.isDisposed || !this.isOpen) return;
+      try {
+        if (!this.renderNow(false)) return;
         const cursor = this.wasmTerm!.getCursor();
         if (this.compositionView?.textContent) this.positionCompositionView(cursor);
         if (cursor.y !== this.lastCursorY) {
           this.lastCursorY = cursor.y;
           this.cursorMoveEmitter.fire();
         }
-
-        // Note: onRender event is intentionally not fired in the render loop
-        // to avoid performance issues. For now, consumers can use requestAnimationFrame
-        // if they need frame-by-frame updates.
-
-        this.animationFrameId = requestAnimationFrame(loop);
+      } finally {
+        if (!this.isDisposed && this.isOpen) this.animationFrameId = requestAnimationFrame(loop);
       }
     };
     this.animationFrameId = requestAnimationFrame(loop);
@@ -1304,10 +1331,10 @@ export class Terminal implements ITerminalCore {
     }
 
     // Remove canvas from DOM
-    if (this.canvas && this.canvas.parentNode) {
-      this.canvas.parentNode.removeChild(this.canvas);
-      this.canvas = undefined;
-    }
+    this.canvas?.remove();
+    this.canvas = undefined;
+    this.scrollbarAnchor?.remove();
+    this.scrollbarAnchor = undefined;
 
     this.compositionView?.remove();
     this.compositionView = undefined;

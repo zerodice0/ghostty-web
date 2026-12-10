@@ -6,8 +6,11 @@
  * Full visual tests are in examples/renderer-demo.html
  */
 
-import { describe, expect, test } from 'bun:test';
-import { DEFAULT_THEME } from './renderer';
+import { describe, expect, mock, spyOn, test } from 'bun:test';
+import { rgbCss } from './render-colors';
+import { CanvasRenderer, DEFAULT_THEME } from './renderer';
+import type { SelectionManager } from './selection-manager';
+import { CellFlags, type GhosttyCell } from './types';
 
 describe('CanvasRenderer', () => {
   describe('Default Theme', () => {
@@ -61,4 +64,136 @@ describe('CanvasRenderer', () => {
       expect(DEFAULT_THEME.cursor).toMatch(hexPattern);
     });
   });
+});
+
+function cell(values: Partial<GhosttyCell> = {}): GhosttyCell {
+  return {
+    codepoint: 0,
+    fg_r: 123,
+    fg_g: 0,
+    fg_b: 0,
+    bg_r: 0,
+    bg_g: 0,
+    bg_b: 0,
+    flags: 0,
+    width: 1,
+    hyperlink_id: 0,
+    grapheme_len: 0,
+    ...values,
+  };
+}
+
+function setup(lines: GhosttyCell[][], overlay?: HTMLElement) {
+  const canvas = document.createElement('canvas');
+  const renderer = new CanvasRenderer(canvas, { devicePixelRatio: 1 }, overlay);
+  const ctx = canvas.getContext('2d')!;
+  const cursor = { x: 0, y: 0, visible: false };
+  const getLine = mock((y: number) => lines[y]);
+  const buffer = {
+    getLine,
+    getCursor: () => cursor,
+    getDimensions: () => ({ rows: lines.length, cols: lines[0].length }),
+    isRowDirty: () => false,
+    clearDirty() {},
+  };
+  return { ctx, cursor, renderer, buffer, getLine };
+}
+
+test('merges matching backgrounds across a wide cell, but not across color, selection or default gaps', () => {
+  const red = { bg_r: 200 };
+  const { renderer, ctx, buffer } = setup([
+    [
+      cell({ ...red, width: 2 }),
+      cell({ width: 0 }),
+      cell(red),
+      cell({ bg_b: 200 }),
+      cell(red),
+      cell(red),
+      cell(),
+      cell(red),
+    ],
+  ]);
+  renderer.setSelectionManager({
+    hasSelection: () => true,
+    getSelectionCoords: () => ({ startRow: 0, endRow: 0, startCol: 5, endCol: 5 }),
+    getDirtySelectionRows: () => new Set<number>(),
+  } as SelectionManager);
+  const rects: [string | CanvasGradient | CanvasPattern, number, number][] = [];
+  spyOn(ctx, 'fillRect').mockImplementation((x, _y, w) => rects.push([ctx.fillStyle, x, w]));
+  renderer.render(buffer);
+  const w = renderer.charWidth;
+  expect(rects.slice(2)).toEqual([
+    [rgbCss(200 << 16), 0, 3 * w],
+    [rgbCss(200), 3 * w, w],
+    [rgbCss(200 << 16), 4 * w, w],
+    [DEFAULT_THEME.selectionBackground, 5 * w, w],
+    [rgbCss(200 << 16), 7 * w, w],
+  ]);
+});
+
+test('redraws both old and new cursor rows and adjacent overflow rows, then idles', () => {
+  const { renderer, cursor, buffer, getLine } = setup(Array.from({ length: 10 }, () => [cell()]));
+  cursor.y = 2;
+  cursor.visible = true;
+  renderer.render(buffer);
+  getLine.mockClear();
+  cursor.y = 7;
+  renderer.render(buffer);
+  expect(getLine.mock.calls.map(([y]) => y)).toEqual([1, 2, 3, 6, 7, 8, 7]);
+  getLine.mockClear();
+  renderer.render(buffer);
+  expect(getLine).not.toHaveBeenCalled();
+});
+
+test('restores cached Canvas2D styles after the cursor, bitmap reset and theme change', () => {
+  const { renderer, ctx, cursor, buffer } = setup([
+    [cell({ codepoint: 65, flags: CellFlags.BOLD })],
+  ]);
+  const seen: unknown[][] = [];
+  spyOn(ctx, 'fillText').mockImplementation((text) => seen.push([text, ctx.font, ctx.fillStyle]));
+  const normal = ['A', 'bold 15px monospace', rgbCss(123 << 16)];
+  let savedFont = '';
+  let savedFill: typeof ctx.fillStyle = '';
+  spyOn(ctx, 'save').mockImplementation(() => {
+    savedFont = ctx.font;
+    savedFill = ctx.fillStyle;
+  });
+  spyOn(ctx, 'restore').mockImplementation(() => {
+    ctx.font = savedFont;
+    ctx.fillStyle = savedFill;
+  });
+  cursor.visible = true;
+  renderer.render(buffer);
+  expect(seen).toEqual([normal, ['A', 'bold 15px monospace', DEFAULT_THEME.cursorAccent]]);
+  seen.length = 0;
+  cursor.visible = false;
+  renderer.render(buffer);
+  expect(seen).toEqual([normal]);
+  seen.length = 0;
+  renderer.resize(1, 1);
+  ctx.font = '10px sans-serif'; // Simulate the browser's canvas reset.
+  renderer.render(buffer);
+  expect(seen).toEqual([normal]);
+  renderer.setTheme({ background: '#112233' });
+  const rect = spyOn(ctx, 'fillRect').mockImplementation(() =>
+    expect(ctx.fillStyle).toBe('#112233')
+  );
+  renderer.render(buffer);
+  expect(rect).toHaveBeenCalledTimes(1);
+});
+
+test('updates overlay fade and scrollback length without repainting clean terminal rows', () => {
+  const overlay = document.createElement('div');
+  const { renderer, buffer, getLine } = setup([[cell()], [cell()]], overlay);
+  let length = 30;
+  const history = { getScrollbackLength: () => length, getScrollbackLine: () => null };
+  renderer.render(buffer, false, 0, history, 1);
+  getLine.mockClear();
+  const oldTop = overlay.firstElementChild?.getAttribute('style');
+  length = 60;
+  renderer.render(buffer, false, 0, history, 0.5);
+  expect(overlay.firstElementChild?.getAttribute('style')).not.toBe(oldTop);
+  renderer.render(buffer, false, 0, history, 0);
+  expect(overlay.style.display).toBe('none');
+  expect(getLine).not.toHaveBeenCalled();
 });
