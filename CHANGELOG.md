@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0-beardr.4
+
+### Performance Improvements
+
+- Reduce Canvas2D redraw work by coalescing ordinary terminal updates, batching cell backgrounds, and caching box drawing, block, and Powerline glyphs. Scrollbar fades no longer repaint the terminal contents.
+
+### Bug Fixes
+
+- Preserve immediate painting after a resize, font change, or input echo, and recover the animation loop after a failed draw.
+
 ## 0.4.0-beardr.3
 
 ### Breaking Changes

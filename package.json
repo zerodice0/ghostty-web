@@ -1,6 +1,6 @@
 {
   "name": "@zerodice0/ghostty-web",
-  "version": "0.4.0-beardr.3",
+  "version": "0.4.0-beardr.4",
   "description": "Fork of coder/ghostty-web using Ghostty v1.4.0 via WebAssembly, with Kitty graphics support",
   "type": "module",
   "main": "./dist/ghostty-web.umd.cjs",
