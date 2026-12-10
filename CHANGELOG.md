@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0-beardr.5
+
+### Bug Fixes
+
+- Preserve grapheme cluster width for joined emoji and flags after a full terminal reset.
+- Fit overflowing two-cell emoji within their cell span without changing their proportions.
+
 ## 0.4.0-beardr.4
 
 ### Performance Improvements
