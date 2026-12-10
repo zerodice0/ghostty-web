@@ -109,7 +109,6 @@ export class Terminal implements ITerminalCore {
   private isDisposed = false;
   private animationFrameId?: number;
   private writeQueue: Uint8Array[] = [];
-  private awaitingEcho = false;
 
   // Addons
   private addons: ITerminalAddon[] = [];
@@ -243,7 +242,6 @@ export class Terminal implements ITerminalCore {
       case 'minimumContrastRatio':
         if (this.renderer && this.wasmTerm) {
           this.renderer.setMinimumContrastRatio(this.options.minimumContrastRatio);
-          this.renderer.render(this.wasmTerm, true, this.viewportY, this);
         }
         break;
 
@@ -268,10 +266,10 @@ export class Terminal implements ITerminalCore {
     }
 
     // Resize canvas to match new font metrics
-    this.renderer.resize(this.cols, this.rows);
+    this.renderer.resize(this.cols, this.rows, this.wasmTerm.graphics);
 
-    // Force full re-render with new font and deliver any mode 2048 report now.
-    this.renderer.render(this.wasmTerm, true, this.viewportY, this);
+    // The resize invalidates the canvas. Deliver any mode 2048 report now;
+    // the render loop will draw the resized canvas in the next frame.
     this.processTerminalResponses();
   }
 
@@ -469,7 +467,7 @@ export class Terminal implements ITerminalCore {
       });
 
       // Size canvas to terminal dimensions (use renderer.resize for proper DPI scaling)
-      this.renderer.resize(this.cols, this.rows);
+      this.renderer.resize(this.cols, this.rows, this.wasmTerm.graphics);
 
       // Create mouse tracking configuration
       const canvas = this.canvas;
@@ -499,7 +497,6 @@ export class Terminal implements ITerminalCore {
           }
           // Clear selection when user types
           this.selectionManager?.clearSelection();
-          this.awaitingEcho = true;
           // Input handler fires data events
           this.dataEmitter.fire(data);
         },
@@ -564,10 +561,8 @@ export class Terminal implements ITerminalCore {
       // Use capture phase to ensure we get the event before browser scrolling
       parent.addEventListener('wheel', this.handleWheel, { passive: false, capture: true });
 
-      // Render initial blank screen (force full redraw)
-      this.renderer.render(this.wasmTerm, true, this.viewportY, this, this.scrollbarOpacity);
-
-      // Start render loop
+      // Initialize the native viewport for synchronous readers without drawing.
+      this.wasmTerm.update();
       this.startRenderLoop();
 
       // The parent is contenteditable too. On touch devices focus neither input
@@ -638,13 +633,6 @@ export class Terminal implements ITerminalCore {
       requestAnimationFrame(callback);
     }
 
-    if (this.awaitingEcho) {
-      this.awaitingEcho = false;
-      if (this.renderer && this.wasmTerm) {
-        this.renderer.render(this.wasmTerm, false, this.viewportY, this, this.scrollbarOpacity);
-      }
-    }
-
     // Render will happen on next animation frame
   }
 
@@ -676,7 +664,6 @@ export class Terminal implements ITerminalCore {
     }
 
     this.commitComposition();
-    this.awaitingEcho = true;
 
     // Check if terminal has bracketed paste mode enabled
     if (this.wasmTerm!.hasBracketedPaste()) {
@@ -704,7 +691,6 @@ export class Terminal implements ITerminalCore {
 
     if (wasUserInput) {
       this.commitComposition();
-      this.awaitingEcho = true;
       // Trigger onData event as if user typed it
       this.dataEmitter.fire(data);
     } else {
@@ -723,12 +709,6 @@ export class Terminal implements ITerminalCore {
       return; // No change
     }
 
-    // Cancel render loop before resize to prevent accessing detached TypedArray
-    // views while WASM reallocates buffers. We restart it after resize completes.
-    // This avoids the background-tab regression of using an isResizing flag
-    // cleared via requestAnimationFrame (rAF is throttled/paused in background tabs).
-    this.cancelRenderLoop();
-
     try {
       // Update dimensions
       this.cols = cols;
@@ -738,22 +718,17 @@ export class Terminal implements ITerminalCore {
       this.wasmTerm!.resize(cols, rows);
 
       // Resize renderer
-      this.renderer!.resize(cols, rows);
+      this.renderer!.resize(cols, rows, this.wasmTerm!.graphics);
 
       // Fire resize event
       this.resizeEmitter.fire({ cols, rows });
-
-      // Force full render
-      this.renderer!.render(this.wasmTerm!, true, this.viewportY, this);
     } catch (e) {
       console.error('Terminal resize failed:', e);
     }
 
     // Resize can generate mode 2048 reports without receiving a write.
     this.processTerminalResponses();
-    // Flush any writes that were queued during resize, then restart render loop
     this.flushWriteQueue();
-    this.startRenderLoop();
   }
 
   /**
@@ -779,8 +754,9 @@ export class Terminal implements ITerminalCore {
     const config = this.buildWasmConfig();
     this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
 
-    // Clear renderer
-    this.renderer!.clear();
+    // Set geometry before the next write. The fresh native viewport is dirty.
+    this.renderer!.resize(this.cols, this.rows, this.wasmTerm.graphics);
+    this.wasmTerm.update();
 
     // Reset title
     this.currentTitle = '';
@@ -1284,7 +1260,7 @@ export class Terminal implements ITerminalCore {
         this.animationFrameId = requestAnimationFrame(loop);
       }
     };
-    loop();
+    this.animationFrameId = requestAnimationFrame(loop);
   }
 
   /**
@@ -1875,11 +1851,6 @@ export class Terminal implements ITerminalCore {
       const progress = Math.min(elapsed / this.SCROLLBAR_FADE_DURATION_MS, 1);
       this.scrollbarOpacity = progress;
 
-      // Trigger render to show updated opacity
-      if (this.renderer && this.wasmTerm) {
-        this.renderer.render(this.wasmTerm, false, this.viewportY, this, this.scrollbarOpacity);
-      }
-
       if (progress < 1) {
         requestAnimationFrame(animate);
       }
@@ -1898,20 +1869,11 @@ export class Terminal implements ITerminalCore {
       const progress = Math.min(elapsed / this.SCROLLBAR_FADE_DURATION_MS, 1);
       this.scrollbarOpacity = startOpacity * (1 - progress);
 
-      // Trigger render to show updated opacity
-      if (this.renderer && this.wasmTerm) {
-        this.renderer.render(this.wasmTerm, false, this.viewportY, this, this.scrollbarOpacity);
-      }
-
       if (progress < 1) {
         requestAnimationFrame(animate);
       } else {
         this.scrollbarVisible = false;
         this.scrollbarOpacity = 0;
-        // Final render to clear scrollbar completely
-        if (this.renderer && this.wasmTerm) {
-          this.renderer.render(this.wasmTerm, false, this.viewportY, this, 0);
-        }
       }
     };
     animate();

@@ -340,3 +340,78 @@ export function drawCustomGlyph(
   // Fill the union once so overlapping arms don't darken faint glyphs.
   ctx.fill();
 }
+
+// Each color page is immutable once created so the browser can reuse its texture.
+// Cap total memory and draw excess colors directly rather than churning pages.
+const ATLAS_COLUMNS = 16;
+const ATLAS_GLYPH_COUNT = 164;
+const ATLAS_ROWS = Math.ceil(ATLAS_GLYPH_COUNT / ATLAS_COLUMNS);
+const ATLAS_BYTES = 2 * 1024 * 1024;
+const ATLAS_MAX_PAGES = 4;
+
+export class CustomGlyphAtlas {
+  private readonly pages = new Map<string, HTMLCanvasElement>();
+
+  constructor(
+    private readonly width: number,
+    private readonly height: number,
+    private readonly dpr: number
+  ) {}
+
+  draw(
+    ctx: CanvasRenderingContext2D,
+    codepoint: number,
+    x: number,
+    y: number,
+    color: string
+  ): boolean {
+    let page = this.pages.get(color);
+    if (!page) {
+      const width = ATLAS_COLUMNS * this.width;
+      const height = ATLAS_ROWS * this.height;
+      if (
+        this.pages.size >= ATLAS_MAX_PAGES ||
+        (this.pages.size + 1) * width * height * 4 > ATLAS_BYTES
+      ) {
+        return false;
+      }
+      page = ctx.canvas.ownerDocument.createElement('canvas');
+      page.width = width;
+      page.height = height;
+      const pageCtx = page.getContext('2d');
+      if (!pageCtx) return false;
+      pageCtx.scale(this.dpr, this.dpr);
+      pageCtx.fillStyle = color;
+      for (let i = 0; i < ATLAS_GLYPH_COUNT; i++) {
+        drawCustomGlyph(
+          pageCtx,
+          i < 160 ? 0x2500 + i : 0xe0b0 + i - 160,
+          (i % ATLAS_COLUMNS) * this.width,
+          Math.floor(i / ATLAS_COLUMNS) * this.height,
+          this.width,
+          this.height,
+          this.dpr
+        );
+      }
+      this.pages.set(color, page);
+    }
+    const i = codepoint >= 0xe0b0 ? codepoint - 0xe0b0 + 160 : codepoint - 0x2500;
+    ctx.drawImage(
+      page,
+      (i % ATLAS_COLUMNS) * this.width,
+      Math.floor(i / ATLAS_COLUMNS) * this.height,
+      this.width,
+      this.height,
+      x / this.dpr,
+      y / this.dpr,
+      this.width / this.dpr,
+      this.height / this.dpr
+    );
+    return true;
+  }
+
+  clear(): void {
+    for (const page of this.pages.values()) page.width = page.height = 0;
+    this.pages.clear();
+  }
+}

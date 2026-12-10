@@ -80,13 +80,18 @@ export class GraphicsReader {
     private terminal: TerminalHandle
   ) {}
 
-  prepare(cellWidth: number, cellHeight: number): void {
+  setCellSize(cellWidth: number, cellHeight: number): void {
     const { wasm, terminal } = this;
     if (cellWidth !== this.cellWidth || cellHeight !== this.cellHeight) {
       wasm.ghostty_web_terminal_set_cell_size?.(terminal, cellWidth, cellHeight);
       this.cellWidth = cellWidth;
       this.cellHeight = cellHeight;
     }
+  }
+
+  prepare(cellWidth: number, cellHeight: number): void {
+    this.setCellSize(cellWidth, cellHeight);
+    const { wasm, terminal } = this;
     this.storage = wasm.ghostty_web_graphics_storage?.(terminal) ?? 0;
     if (!this.storage) return;
     this.scratch ||= wasm.ghostty_wasm_alloc_u8_array(PLACEMENT_SIZE);

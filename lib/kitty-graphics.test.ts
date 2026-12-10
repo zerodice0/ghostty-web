@@ -161,15 +161,18 @@ describe('Kitty graphics', () => {
     const linkId = term.getLine(0)?.[0].hyperlink_id ?? 0;
     expect(linkId).toBeGreaterThan(0);
     const line = spyOn(term, 'getLine');
+    const viewport = spyOn(term, 'getViewport');
     const history = spyOn(term, 'getScrollbackLine');
     try {
       renderer.setHoveredHyperlinkId(linkId);
       renderer.render(term, true, 1.5, term);
       expect(history.mock.calls).toEqual([[0], [0]]);
-      expect(line.mock.calls).toEqual([[0], [1], [2], [0], [1], [2]]);
+      expect(line).not.toHaveBeenCalled();
+      expect(viewport).toHaveBeenCalledTimes(1);
     } finally {
       history.mockRestore();
       line.mockRestore();
+      viewport.mockRestore();
     }
   });
 
@@ -409,19 +412,23 @@ describe('Kitty graphics', () => {
     const allocate = spyOn(wasm, 'ghostty_wasm_alloc_u8_array');
     term.graphics[exportsKey] = wasm;
     const line = spyOn(term, 'getLine');
+    const viewport = spyOn(term, 'getViewport');
     const draw = spyOn(ctx, 'drawImage');
     try {
       term.write('Text');
       renderer.render(term, true);
-      expect(line.mock.calls).toEqual([[0], [1], [2], [3]]);
+      expect(line).not.toHaveBeenCalled();
+      expect(viewport).toHaveBeenCalledTimes(1);
       renderer.render(term);
-      expect(line.mock.calls).toEqual([[0], [1], [2], [3]]);
+      expect(line).not.toHaveBeenCalled();
+      expect(viewport).toHaveBeenCalledTimes(1);
       expect(storage).toHaveBeenCalledTimes(2);
       for (const operation of [begin, tick, size, allocate, draw]) {
         expect(operation).not.toHaveBeenCalled();
       }
     } finally {
       line.mockRestore();
+      viewport.mockRestore();
       draw.mockRestore();
     }
   });

@@ -1,5 +1,5 @@
-import { describe, expect, test } from 'bun:test';
-import { drawCustomGlyph, isCustomGlyph } from './custom-glyphs';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { CustomGlyphAtlas, drawCustomGlyph, isCustomGlyph } from './custom-glyphs';
 
 function drawing(codepoint: number, dpr: number, col = 0, row = 0) {
   const width = Math.round(7.5 * dpr);
@@ -193,5 +193,30 @@ describe('custom cell glyphs', () => {
       }
     }
     expect(isCustomGlyph(0xe0a0)).toBe(false);
+  });
+});
+
+describe('custom glyph atlas', () => {
+  test('reuses a color page at backing-store cell boundaries and bounds page count', () => {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d')!;
+    const blit = spyOn(ctx, 'drawImage');
+    const atlas = new CustomGlyphAtlas(21, 21, 2.625);
+
+    expect(atlas.draw(ctx, 0x2500, 21, 21, '#000000')).toBe(true);
+    expect(atlas.draw(ctx, 0xe0b0, 42, 42, '#000000')).toBe(true);
+    const page = blit.mock.calls[0][0] as HTMLCanvasElement;
+    expect(blit.mock.calls[0]).toEqual([page, 0, 0, 21, 21, 8, 8, 8, 8]);
+    expect(blit.mock.calls[1]).toEqual([page, 0, 210, 21, 21, 16, 16, 8, 8]);
+    for (const color of ['#111111', '#222222', '#333333']) {
+      expect(atlas.draw(ctx, 0x2500, 0, 0, color)).toBe(true);
+    }
+    expect(atlas.draw(ctx, 0x2500, 0, 0, '#444444')).toBe(false);
+    expect(blit).toHaveBeenCalledTimes(5);
+
+    atlas.clear();
+    expect(page.width).toBe(0);
+    expect(page.height).toBe(0);
+    expect(atlas.draw(ctx, 0x2500, 0, 0, '#444444')).toBe(true);
   });
 });

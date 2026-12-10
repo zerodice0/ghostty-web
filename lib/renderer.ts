@@ -10,7 +10,7 @@
  * - Dirty line optimization for 60 FPS
  */
 
-import { drawCustomGlyph, isCustomGlyph } from './custom-glyphs';
+import { CustomGlyphAtlas, drawCustomGlyph, isCustomGlyph } from './custom-glyphs';
 import type { ITheme } from './interfaces';
 import {
   type GraphicsPixels,
@@ -33,6 +33,8 @@ import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
 // Interface for objects that can be rendered
 export interface IRenderable {
   getLine(y: number): GhosttyCell[] | null;
+  /** Borrow the current viewport after getCursor() syncs it; valid for this render call. */
+  getViewport?(): readonly GhosttyCell[];
   getCursor(): { x: number; y: number; visible: boolean };
   getDimensions(): { cols: number; rows: number };
   isRowDirty(y: number): boolean;
@@ -140,6 +142,11 @@ export class CanvasRenderer {
   private fontFamily: string;
   private lineHeight: number;
   private minimumContrastRatio: number;
+  private customGlyphAtlas?: CustomGlyphAtlas;
+  private fonts: string[] = [];
+  private fillStyle?: string;
+  private activeFont?: string;
+  private colorCache = new Map<number, string>();
   private contrastCache = new Map<number, string | undefined>();
   private themeBackground?: number;
   private selectionBackground?: number;
@@ -157,7 +164,10 @@ export class CanvasRenderer {
   private cursorBlinkInterval?: number;
   private lastCursorPosition: { x: number; y: number } = { x: 0, y: 0 };
   private lastCursorDrawn = false;
-  private lastGraphicScrollbarOpacity = 0;
+  private cursorStyleChanged = false;
+  private lastScrollbarOpacity = 0;
+  private lastScrollbackLength = 0;
+  private needsRedraw = true;
   private graphicPlacements?: readonly GraphicsPlacement[];
   private previousGraphics?: IRenderable['graphics'];
   private lastBitmapStorageGeneration?: bigint;
@@ -224,6 +234,7 @@ export class CanvasRenderer {
 
     // Measure font metrics
     this.metrics = this.measureFont();
+    this.updateFonts();
 
     // Setup cursor blinking if enabled
     if (this.cursorBlink) {
@@ -264,6 +275,31 @@ export class CanvasRenderer {
    */
   public remeasureFont(): void {
     this.metrics = this.measureFont();
+    this.customGlyphAtlas?.clear();
+    this.customGlyphAtlas = undefined;
+    this.needsRedraw = true;
+  }
+
+  private updateFonts(): void {
+    const base = `${this.fontSize}px ${this.fontFamily}`;
+    this.fonts = [base, `bold ${base}`, `italic ${base}`, `italic bold ${base}`];
+  }
+
+  private setFillStyle(style: string): void {
+    if (style !== this.fillStyle) {
+      this.ctx.fillStyle = style;
+      this.fillStyle = style;
+    }
+  }
+
+  private cssColor(rgb: number): string {
+    let style = this.colorCache.get(rgb);
+    if (style === undefined) {
+      style = rgbCss(rgb);
+      if (this.colorCache.size >= 2048) this.colorCache.clear();
+      this.colorCache.set(rgb, style);
+    }
+    return style;
   }
 
   // ==========================================================================
@@ -283,6 +319,7 @@ export class CanvasRenderer {
     this.selectionBackground = normalize(this.theme.selectionBackground);
     this.selectionForeground = normalize(this.theme.selectionForeground);
     this.ctx.fillStyle = previous;
+    this.fillStyle = undefined;
   }
 
   private cellBackground(cell: GhosttyCell): number | undefined {
@@ -309,7 +346,7 @@ export class CanvasRenderer {
   /**
    * Resize canvas to fit terminal dimensions
    */
-  public resize(cols: number, rows: number): void {
+  public resize(cols: number, rows: number, graphics?: GraphicsReader): void {
     const pixelWidth = cols * this.cellWidthPx;
     const pixelHeight = rows * this.cellHeightPx;
     const cssWidth = pixelWidth / this.devicePixelRatio;
@@ -325,13 +362,17 @@ export class CanvasRenderer {
 
     // Scale context to match DPI (setting canvas.width/height resets the context)
     this.ctx.scale(this.devicePixelRatio, this.devicePixelRatio);
+    this.needsRedraw = true;
+    this.fillStyle = this.activeFont = undefined;
+    // External graphics sources may only implement the per-frame prepare hook.
+    graphics?.setCellSize?.(this.cellWidthPx, this.cellHeightPx);
 
     // Set text rendering properties for crisp text
     this.ctx.textBaseline = 'alphabetic';
     this.ctx.textAlign = 'left';
 
     // Fill background after resize
-    this.ctx.fillStyle = this.theme.background;
+    this.setFillStyle(this.theme.background);
     this.ctx.fillRect(0, 0, cssWidth, cssHeight);
   }
 
@@ -358,24 +399,34 @@ export class CanvasRenderer {
     const dims = buffer.getDimensions();
     const scrollbackLength = scrollbackProvider ? scrollbackProvider.getScrollbackLength() : 0;
     const historyRows = Math.min(scrollbackLength, Math.floor(viewportY));
-    const getLine = (y: number): GhosttyCell[] | null =>
-      y < historyRows && scrollbackProvider
-        ? scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y)
-        : buffer.getLine(y - historyRows);
+    let viewport: readonly GhosttyCell[] | undefined;
+    const getLine = (y: number): GhosttyCell[] | null => {
+      if (y < 0 || y >= dims.rows) return null;
+      if (y < historyRows && scrollbackProvider) {
+        return scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y);
+      }
+      const row = y - historyRows;
+      if (!buffer.getViewport) return buffer.getLine(row);
+      // getLine() on the WASM buffer copies and decodes the entire viewport.
+      // Borrow its pooled cells once instead, and only when a row needs drawing.
+      viewport ??= buffer.getViewport();
+      const start = row * dims.cols;
+      return viewport.slice(start, start + dims.cols);
+    };
     const images = buffer.graphics?.getPlacements(historyRows);
     const hasImages = Boolean(images?.length);
     if (this.previousGraphics !== buffer.graphics) {
       this.clearGraphicBitmaps();
       this.previousGraphics = buffer.graphics;
     }
-    if (
-      hasImages &&
-      (this.retryGraphicBitmaps || scrollbarOpacity !== this.lastGraphicScrollbarOpacity)
-    ) {
-      forceAll = true;
-    }
+    const opacity = scrollbackLength > 0 ? scrollbarOpacity : 0;
+    const scrollbarChanged =
+      opacity !== this.lastScrollbarOpacity ||
+      (opacity > 0 && scrollbackLength !== this.lastScrollbackLength);
+    if ((hasImages && this.retryGraphicBitmaps) || scrollbarChanged) forceAll = true;
     this.retryGraphicBitmaps = false;
-    this.lastGraphicScrollbarOpacity = scrollbarOpacity;
+    this.lastScrollbarOpacity = opacity;
+    this.lastScrollbackLength = scrollbackLength;
     const removedImages = !hasImages && Boolean(this.graphicPlacements?.length);
     if (images !== this.graphicPlacements) {
       if (hasImages || this.graphicPlacements?.length) forceAll = true;
@@ -405,30 +456,15 @@ export class CanvasRenderer {
       this.lastViewportY = viewportY;
     }
 
-    // Check if cursor position changed or if blinking (need to redraw cursor line)
+    forceAll ||= this.needsRedraw;
+    this.needsRedraw = false;
+    // Invalidate both the old and new cursor rows on changes, not on idle frames.
     const cursorMoved =
       cursor.x !== this.lastCursorPosition.x || cursor.y !== this.lastCursorPosition.y;
     const drawCursor = viewportY === 0 && cursor.visible && this.cursorVisible;
-    if (hasImages && (cursorMoved || drawCursor !== this.lastCursorDrawn)) forceAll = true;
-    if (!hasImages && (cursorMoved || this.cursorBlink)) {
-      // Mark cursor lines as needing redraw
-      if (!forceAll && !buffer.isRowDirty(cursor.y)) {
-        // Need to redraw cursor line
-        const line = buffer.getLine(cursor.y);
-        if (line) {
-          this.renderLine(line, cursor.y, dims.cols);
-        }
-      }
-      if (cursorMoved && this.lastCursorPosition.y !== cursor.y) {
-        // Also redraw old cursor line if cursor moved to different line
-        if (!forceAll && !buffer.isRowDirty(this.lastCursorPosition.y)) {
-          const line = buffer.getLine(this.lastCursorPosition.y);
-          if (line) {
-            this.renderLine(line, this.lastCursorPosition.y, dims.cols);
-          }
-        }
-      }
-    }
+    const cursorChanged =
+      cursorMoved || drawCursor !== this.lastCursorDrawn || this.cursorStyleChanged;
+    this.cursorStyleChanged = false;
 
     // Check if we need to redraw selection-related lines
     const hasSelection = this.selectionManager && this.selectionManager.hasSelection();
@@ -461,8 +497,7 @@ export class CanvasRenderer {
     // Track rows with hyperlinks that need redraw when hover changes
     const hyperlinkRows = new Set<number>();
     const hyperlinkChanged = this.hoveredHyperlinkId !== this.previousHoveredHyperlinkId;
-    const linkRangeChanged =
-      JSON.stringify(this.hoveredLinkRange) !== JSON.stringify(this.previousHoveredLinkRange);
+    const linkRangeChanged = this.hoveredLinkRange !== this.previousHoveredLinkRange;
 
     if (hyperlinkChanged) {
       // Find rows containing the old or new hovered hyperlink
@@ -473,8 +508,9 @@ export class CanvasRenderer {
         if (line) {
           for (const cell of line) {
             if (
-              cell.hyperlink_id === this.hoveredHyperlinkId ||
-              cell.hyperlink_id === this.previousHoveredHyperlinkId
+              cell.hyperlink_id &&
+              (cell.hyperlink_id === this.hoveredHyperlinkId ||
+                cell.hyperlink_id === this.previousHoveredHyperlinkId)
             ) {
               hyperlinkRows.add(y);
               break; // Found hyperlink in this row
@@ -517,7 +553,13 @@ export class CanvasRenderer {
       const needsRender =
         viewportY > 0
           ? true
-          : forceAll || buffer.isRowDirty(y) || selectionRows.has(y) || hyperlinkRows.has(y);
+          : forceAll ||
+            buffer.isRowDirty(y) ||
+            selectionRows.has(y) ||
+            hyperlinkRows.has(y) ||
+            (cursorChanged &&
+              ((drawCursor && y === cursor.y) ||
+                (this.lastCursorDrawn && y === this.lastCursorPosition.y)));
 
       if (needsRender) {
         rowsToRender.add(y);
@@ -568,14 +610,14 @@ export class CanvasRenderer {
     // Link underlines are drawn during cell rendering (see renderCell)
 
     // Render cursor (only if we're at the bottom, not scrolled)
-    if (drawCursor && (!hasImages || rowsToRender.size)) {
-      this.renderCursor(cursor.x, cursor.y);
+    if (drawCursor && (hasImages ? rowsToRender.size : rowsToRender.has(cursor.y))) {
+      this.renderCursor(cursor.x, cursor.y, getLine);
     }
     this.lastCursorDrawn = drawCursor;
 
     // Render scrollbar if scrolled or scrollback exists (with opacity for fade effect)
-    if (scrollbackProvider && scrollbarOpacity > 0 && (!hasImages || rowsToRender.size)) {
-      this.renderScrollbar(viewportY, scrollbackLength, dims.rows, scrollbarOpacity);
+    if (opacity > 0 && rowsToRender.size) {
+      this.renderScrollbar(viewportY, scrollbackLength, dims.rows, opacity);
     }
 
     // Update last cursor position
@@ -768,18 +810,41 @@ export class CanvasRenderer {
     // clearRect is needed because fillRect composites rather than replaces,
     // so transparent/translucent backgrounds wouldn't clear previous content.
     this.ctx.clearRect(0, lineY, lineWidth, this.metrics.height);
-    this.ctx.fillStyle = this.theme.background;
+    this.setFillStyle(this.theme.background);
     this.ctx.fillRect(0, lineY, lineWidth, this.metrics.height);
   }
 
   private renderLineBackgrounds(line: GhosttyCell[], y: number): void {
-    // PASS 1: Draw all cell backgrounds first
-    // This ensures all backgrounds are painted before any text, allowing text
-    // to "bleed" across cell boundaries without being covered by adjacent backgrounds
+    // Batch consecutive backgrounds of the same color. Preserve their order
+    // and keep them behind all text, including glyphs that overhang a cell.
+    const width = this.metrics.width;
+    const height = this.metrics.height;
+    const top = y * height;
+    let style: string | undefined;
+    let start = 0;
+    let end = 0;
     for (let x = 0; x < line.length; x++) {
       const cell = line[x];
-      if (cell.width === 0) continue; // Skip spacer cells for wide characters
-      this.renderCellBackground(cell, x, y);
+      if (cell.width === 0) continue;
+      const background = this.cellBackground(cell);
+      const next = this.isInSelection(x, y)
+        ? this.theme.selectionBackground
+        : background === undefined
+          ? undefined
+          : this.cssColor(background);
+      if (next !== style || x !== end) {
+        if (style !== undefined) {
+          this.setFillStyle(style);
+          this.ctx.fillRect(start * width, top, (end - start) * width, height);
+        }
+        start = x;
+        style = next;
+      }
+      end = x + cell.width;
+    }
+    if (style !== undefined) {
+      this.setFillStyle(style);
+      this.ctx.fillRect(start * width, top, (end - start) * width, height);
     }
   }
 
@@ -790,33 +855,6 @@ export class CanvasRenderer {
       const cell = line[x];
       if (cell.width === 0) continue; // Skip spacer cells for wide characters
       this.renderCellText(cell, x, y);
-    }
-  }
-
-  /**
-   * Render a cell's background only (Pass 1 of two-pass rendering)
-   * Selection highlighting is integrated here to avoid z-order issues with
-   * complex glyphs (like Devanagari) that extend outside their cell bounds.
-   */
-  private renderCellBackground(cell: GhosttyCell, x: number, y: number): void {
-    const cellX = x * this.metrics.width;
-    const cellY = y * this.metrics.height;
-    const cellWidth = this.metrics.width * cell.width;
-
-    // Check if this cell is selected
-    const isSelected = this.isInSelection(x, y);
-
-    if (isSelected) {
-      // Draw selection background (solid color, not overlay)
-      this.ctx.fillStyle = this.theme.selectionBackground;
-      this.ctx.fillRect(cellX, cellY, cellWidth, this.metrics.height);
-      return; // Selection background replaces cell background
-    }
-
-    const background = this.cellBackground(cell);
-    if (background !== undefined) {
-      this.ctx.fillStyle = rgbCss(background);
-      this.ctx.fillRect(cellX, cellY, cellWidth, this.metrics.height);
     }
   }
 
@@ -837,11 +875,13 @@ export class CanvasRenderer {
       return;
     }
 
+    const hasInk = cell.codepoint > 32 || cell.grapheme_len > 0;
+    const decorated = cell.flags & (CellFlags.UNDERLINE | CellFlags.STRIKETHROUGH);
+    if (!hasInk && !decorated && !cell.hyperlink_id && !this.hoveredLinkRange) return;
+
     const selected = this.isInSelection(x, y);
     const faint = !colorOverride && Boolean(cell.flags & CellFlags.FAINT);
     const custom = isCustomGlyph(cell.codepoint);
-    const hasInk = cell.codepoint > 32 || cell.grapheme_len > 0;
-    const decorated = cell.flags & (CellFlags.UNDERLINE | CellFlags.STRIKETHROUGH);
     let adjusted: string | undefined;
     if (hasInk || decorated) {
       let foreground: number | undefined;
@@ -859,31 +899,51 @@ export class CanvasRenderer {
           : (this.cellBackground(cell) ?? this.themeBackground);
         if (background !== undefined) adjusted = this.contrastColor(foreground, background, faint);
       }
-      this.ctx.fillStyle =
+      this.setFillStyle(
         colorOverride ??
-        adjusted ??
-        (selected ? this.theme.selectionForeground : rgbCss(foreground ?? 0));
+          adjusted ??
+          (selected ? this.theme.selectionForeground : this.cssColor(foreground ?? 0))
+      );
     }
 
     // An adjusted faint color already includes the intended opacity against the cell background.
-    const previousAlpha = this.ctx.globalAlpha;
-    if (faint && adjusted === undefined) this.ctx.globalAlpha *= FAINT_OPACITY;
+    const previousAlpha = faint && adjusted === undefined ? this.ctx.globalAlpha : undefined;
+    if (previousAlpha !== undefined) this.ctx.globalAlpha = previousAlpha * FAINT_OPACITY;
 
     if (custom) {
-      drawCustomGlyph(
-        this.ctx,
-        cell.codepoint,
-        x * this.cellWidthPx,
-        y * this.cellHeightPx,
-        cell.width * this.cellWidthPx,
+      const xPx = x * this.cellWidthPx;
+      const yPx = y * this.cellHeightPx;
+      const color = this.fillStyle;
+      this.customGlyphAtlas ??= new CustomGlyphAtlas(
+        this.cellWidthPx,
         this.cellHeightPx,
         this.devicePixelRatio
       );
+      if (
+        cell.width !== 1 ||
+        !color ||
+        !this.customGlyphAtlas.draw(this.ctx, cell.codepoint, xPx, yPx, color)
+      ) {
+        drawCustomGlyph(
+          this.ctx,
+          cell.codepoint,
+          xPx,
+          yPx,
+          cell.width * this.cellWidthPx,
+          this.cellHeightPx,
+          this.devicePixelRatio
+        );
+      }
     } else if (hasInk) {
-      let fontStyle = '';
-      if (cell.flags & CellFlags.ITALIC) fontStyle += 'italic ';
-      if (cell.flags & CellFlags.BOLD) fontStyle += 'bold ';
-      this.ctx.font = `${fontStyle}${this.fontSize}px ${this.fontFamily}`;
+      const font =
+        this.fonts[
+          Number(Boolean(cell.flags & CellFlags.BOLD)) +
+            2 * Number(Boolean(cell.flags & CellFlags.ITALIC))
+        ];
+      if (font !== this.activeFont) {
+        this.ctx.font = font;
+        this.activeFont = font;
+      }
       const char =
         cell.grapheme_len > 0 && this.currentBuffer?.getGraphemeString
           ? this.currentBuffer.getGraphemeString(y, x)
@@ -913,7 +973,7 @@ export class CanvasRenderer {
       this.ctx.stroke();
     }
 
-    this.ctx.globalAlpha = previousAlpha;
+    if (previousAlpha !== undefined) this.ctx.globalAlpha = previousAlpha;
 
     // Draw hyperlink underline (for OSC8 hyperlinks)
     if (cell.hyperlink_id > 0) {
@@ -955,11 +1015,11 @@ export class CanvasRenderer {
   /**
    * Render cursor
    */
-  private renderCursor(x: number, y: number): void {
+  private renderCursor(x: number, y: number, getLine: (y: number) => GhosttyCell[] | null): void {
     const cursorX = x * this.metrics.width;
     const cursorY = y * this.metrics.height;
 
-    this.ctx.fillStyle = this.theme.cursor;
+    this.setFillStyle(this.theme.cursor);
 
     switch (this.cursorStyle) {
       case 'block':
@@ -967,7 +1027,7 @@ export class CanvasRenderer {
         this.ctx.fillRect(cursorX, cursorY, this.metrics.width, this.metrics.height);
         // Re-draw character under cursor with cursorAccent color
         {
-          const line = this.currentBuffer?.getLine(y);
+          const line = getLine(y);
           if (line?.[x]) {
             this.ctx.save();
             this.ctx.beginPath();
@@ -975,6 +1035,7 @@ export class CanvasRenderer {
             this.ctx.clip();
             this.renderCellText(line[x], x, y, this.theme.cursorAccent);
             this.ctx.restore();
+            this.fillStyle = this.activeFont = undefined;
           }
         }
         break;
@@ -1029,16 +1090,18 @@ export class CanvasRenderer {
     this.theme = { ...DEFAULT_THEME, ...theme };
 
     this.updateThemeColors();
+    this.needsRedraw = true;
   }
 
   public setLineHeight(value: number): void {
     this.lineHeight = normalizeLineHeight(value);
-    this.metrics = this.measureFont();
+    this.remeasureFont();
   }
 
   public setMinimumContrastRatio(value: number): void {
     this.minimumContrastRatio = normalizeContrastRatio(value);
     this.contrastCache.clear();
+    this.needsRedraw = true;
   }
 
   /**
@@ -1046,7 +1109,8 @@ export class CanvasRenderer {
    */
   public setFontSize(size: number): void {
     this.fontSize = size;
-    this.metrics = this.measureFont();
+    this.updateFonts();
+    this.remeasureFont();
   }
 
   /**
@@ -1054,14 +1118,17 @@ export class CanvasRenderer {
    */
   public setFontFamily(family: string): void {
     this.fontFamily = family;
-    this.metrics = this.measureFont();
+    this.updateFonts();
+    this.remeasureFont();
   }
 
   /**
    * Update cursor style
    */
   public setCursorStyle(style: 'block' | 'underline' | 'bar'): void {
+    if (this.cursorStyle === style) return;
     this.cursorStyle = style;
+    this.cursorStyleChanged = true;
   }
 
   /**
@@ -1104,7 +1171,7 @@ export class CanvasRenderer {
 
     // Always clear the scrollbar area first (fixes ghosting when fading out)
     ctx.clearRect(scrollbarX - 2, 0, scrollbarWidth + 6, canvasHeight);
-    ctx.fillStyle = this.theme.background;
+    this.setFillStyle(this.theme.background);
     ctx.fillRect(scrollbarX - 2, 0, scrollbarWidth + 6, canvasHeight);
 
     // Don't draw scrollbar if fully transparent or no scrollback
@@ -1119,13 +1186,13 @@ export class CanvasRenderer {
     const thumbY = scrollbarPadding + (scrollbarTrackHeight - thumbHeight) * (1 - scrollPosition);
 
     // Draw scrollbar track (subtle background) with opacity
-    ctx.fillStyle = `rgba(128, 128, 128, ${0.1 * opacity})`;
+    this.setFillStyle(`rgba(128, 128, 128, ${0.1 * opacity})`);
     ctx.fillRect(scrollbarX, scrollbarPadding, scrollbarWidth, scrollbarTrackHeight);
 
     // Draw scrollbar thumb with opacity
     const isScrolled = viewportY > 0;
     const baseOpacity = isScrolled ? 0.5 : 0.3;
-    ctx.fillStyle = `rgba(128, 128, 128, ${baseOpacity * opacity})`;
+    this.setFillStyle(`rgba(128, 128, 128, ${baseOpacity * opacity})`);
     ctx.fillRect(scrollbarX, thumbY, scrollbarWidth, thumbHeight);
   }
   public getMetrics(): FontMetrics {
@@ -1219,7 +1286,8 @@ export class CanvasRenderer {
     // clearRect first because fillRect composites rather than replaces,
     // so transparent/translucent backgrounds wouldn't clear previous content.
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    this.ctx.fillStyle = this.theme.background;
+    this.needsRedraw = true;
+    this.setFillStyle(this.theme.background);
     this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
   }
 
@@ -1227,6 +1295,7 @@ export class CanvasRenderer {
    * Cleanup resources
    */
   public dispose(): void {
+    this.customGlyphAtlas?.clear();
     this.clearGraphicBitmaps();
     this.stopCursorBlink();
   }
