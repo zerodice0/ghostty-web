@@ -980,7 +980,13 @@ export class CanvasRenderer {
         cell.grapheme_len > 0 && this.currentBuffer?.getGraphemeString
           ? this.currentBuffer.getGraphemeString(y, x)
           : String.fromCodePoint(cell.codepoint || 32);
-      this.ctx.fillText(char, cellX, cellY + this.metrics.baseline);
+      // Color emoji fallback can advance farther than the monospace grid.
+      // Fit the composed glyph to its cell span without clipping its ink.
+      if (cell.width === 2 && /^(?:\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u.test(char)) {
+        this.ctx.fillText(char, cellX, cellY + this.metrics.baseline, cellWidth);
+      } else {
+        this.ctx.fillText(char, cellX, cellY + this.metrics.baseline);
+      }
     }
 
     // Draw underline

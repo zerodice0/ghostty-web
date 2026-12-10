@@ -489,7 +489,7 @@ index 0000000..dd435ff
 +        _ = terminal_c.set(handle, .size_cb, @ptrCast(&getSize));
 +    }
 +    t.modes.set(.linefeed, false);
-+    t.modes.set(.grapheme_cluster, true);
++    t.modes.setDefault(.grapheme_cluster, true);
 +
 +    _ = terminal_c.set(handle, .userdata, wrapper);
 +    _ = terminal_c.set(handle, .write_pty, @ptrCast(&queueResponse));

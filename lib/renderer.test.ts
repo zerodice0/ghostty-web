@@ -145,6 +145,27 @@ test('redraws both old and new cursor rows and adjacent overflow rows, then idle
   expect(getLine).not.toHaveBeenCalled();
 });
 
+test('fits an intact emoji to its span without squeezing CJK or moving the next cell', () => {
+  const emoji = '✈️';
+  const { ctx, renderer, buffer } = setup([
+    [
+      cell({ codepoint: emoji.codePointAt(0), grapheme_len: 2, width: 2 }),
+      cell({ width: 0 }),
+      cell({ codepoint: 'R'.codePointAt(0) }),
+      cell({ codepoint: '한'.codePointAt(0), width: 2 }),
+      cell({ width: 0 }),
+    ],
+  ]);
+  const { width, baseline } = renderer.getMetrics();
+  const draw = spyOn(ctx, 'fillText');
+  renderer.render({ ...buffer, getGraphemeString: () => emoji });
+  expect(draw.mock.calls).toEqual([
+    [emoji, 0, baseline, 2 * width],
+    ['R', 2 * width, baseline],
+    ['한', 3 * width, baseline],
+  ]);
+});
+
 test('restores cached Canvas2D styles after the cursor, bitmap reset and theme change', () => {
   const { renderer, ctx, cursor, buffer } = setup([
     [cell({ codepoint: 65, flags: CellFlags.BOLD })],

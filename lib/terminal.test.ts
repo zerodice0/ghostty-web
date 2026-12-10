@@ -3017,6 +3017,28 @@ describe('Grapheme Cluster Support', () => {
     term.dispose();
   });
 
+  test('RIS restores grapheme clustering after a host opts out', async () => {
+    const term = await createIsolatedTerminal();
+    term.open(container!);
+    try {
+      term.write('\x1b[?2027l');
+      expect(term.wasmTerm!.getMode(2027, false)).toBe(false);
+      term.write('\x1bcL👩‍💻R');
+      const vt = term.wasmTerm!;
+      expect(vt.getMode(2027, false)).toBe(true);
+      expect(vt.getGraphemeString(0, 1)).toBe('👩‍💻');
+      expect(
+        vt
+          .getLine(0)
+          ?.slice(0, 4)
+          .map((cell) => cell.width)
+      ).toEqual([1, 2, 0, 1]);
+      expect(vt.getGraphemeString(0, 3)).toBe('R');
+    } finally {
+      term.dispose();
+    }
+  });
+
   test('grapheme cluster mode 2027 is enabled by default', async () => {
     const term = await createIsolatedTerminal();
     term.open(container!);
