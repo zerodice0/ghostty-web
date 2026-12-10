@@ -30,6 +30,8 @@ import type { SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
 import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
 
+const EMOJI_PRESENTATION = /^(?:\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u;
+
 // Interface for objects that can be rendered
 export interface IRenderable {
   getLine(y: number): GhosttyCell[] | null;
@@ -980,12 +982,11 @@ export class CanvasRenderer {
         cell.grapheme_len > 0 && this.currentBuffer?.getGraphemeString
           ? this.currentBuffer.getGraphemeString(y, x)
           : String.fromCodePoint(cell.codepoint || 32);
-      // Color emoji fallback can advance farther than the monospace grid.
-      // Fit the composed glyph to its cell span without clipping its ink.
-      if (cell.width === 2 && /^(?:\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u.test(char)) {
-        this.ctx.fillText(char, cellX, cellY + this.metrics.baseline, cellWidth);
+      const baselineY = cellY + this.metrics.baseline;
+      if (cell.width === 2 && EMOJI_PRESENTATION.test(char)) {
+        this.drawEmojiInCell(char, cellX, baselineY, cellWidth);
       } else {
-        this.ctx.fillText(char, cellX, cellY + this.metrics.baseline);
+        this.ctx.fillText(char, cellX, baselineY);
       }
     }
 
@@ -1047,6 +1048,31 @@ export class CanvasRenderer {
         this.ctx.lineTo(cellX + cellWidth, underlineY);
         this.ctx.stroke();
       }
+    }
+  }
+
+  private drawEmojiInCell(text: string, x: number, baselineY: number, width: number): void {
+    const ctx = this.ctx;
+    const {
+      actualBoundingBoxLeft: left,
+      actualBoundingBoxRight: right,
+      actualBoundingBoxAscent: ascent,
+      actualBoundingBoxDescent: descent,
+    } = ctx.measureText(text);
+    if (left > 0 || right > width) {
+      // Fit the ink uniformly, centering it horizontally while keeping its original vertical center.
+      const inkWidth = left + right;
+      const scale = Math.min(1, width / inkWidth);
+      ctx.save();
+      ctx.translate(
+        x + (width - inkWidth * scale) / 2 + left * scale,
+        baselineY + ((descent - ascent) * (1 - scale)) / 2
+      );
+      ctx.scale(scale, scale);
+      ctx.fillText(text, 0, 0);
+      ctx.restore();
+    } else {
+      ctx.fillText(text, x, baselineY);
     }
   }
 

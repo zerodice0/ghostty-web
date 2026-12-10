@@ -3039,6 +3039,25 @@ describe('Grapheme Cluster Support', () => {
     }
   });
 
+  test.each([true, false])(
+    'DECSTR and alternate screens preserve the current 2027 mode (%s)',
+    async (enabled) => {
+      const term = await createIsolatedTerminal();
+      term.open(container!);
+      try {
+        const vt = term.wasmTerm!;
+        if (!enabled) term.write('\x1b[?2027l');
+        expect(vt.getMode(2027, false)).toBe(enabled);
+        for (const sequence of ['\x1b[!p', '\x1b[?1049h', '\x1b[?1049l']) {
+          term.write(sequence);
+          expect(vt.getMode(2027, false)).toBe(enabled);
+        }
+      } finally {
+        term.dispose();
+      }
+    }
+  );
+
   test('grapheme cluster mode 2027 is enabled by default', async () => {
     const term = await createIsolatedTerminal();
     term.open(container!);

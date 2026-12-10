@@ -145,26 +145,50 @@ test('redraws both old and new cursor rows and adjacent overflow rows, then idle
   expect(getLine).not.toHaveBeenCalled();
 });
 
-test('fits an intact emoji to its span without squeezing CJK or moving the next cell', () => {
-  const emoji = '✈️';
-  const { ctx, renderer, buffer } = setup([
-    [
-      cell({ codepoint: emoji.codePointAt(0), grapheme_len: 2, width: 2 }),
-      cell({ width: 0 }),
-      cell({ codepoint: 'R'.codePointAt(0) }),
-      cell({ codepoint: '한'.codePointAt(0), width: 2 }),
-      cell({ width: 0 }),
-    ],
-  ]);
-  const { width, baseline } = renderer.getMetrics();
-  const draw = spyOn(ctx, 'fillText');
-  renderer.render({ ...buffer, getGraphemeString: () => emoji });
-  expect(draw.mock.calls).toEqual([
-    [emoji, 0, baseline, 2 * width],
-    ['R', 2 * width, baseline],
-    ['한', 3 * width, baseline],
-  ]);
-});
+test.each([true, false])(
+  'fits only overflowing emoji while leaving neighboring text alone (%s)',
+  (overflow) => {
+    const emoji = '✈️';
+    const { ctx, renderer, buffer } = setup([
+      [
+        cell({ codepoint: emoji.codePointAt(0), grapheme_len: 2, width: 2 }),
+        cell({ width: 0 }),
+        cell({ codepoint: 'R'.codePointAt(0) }),
+        cell({ codepoint: '한'.codePointAt(0), width: 2 }),
+        cell({ width: 0 }),
+      ],
+    ]);
+    const { width, baseline } = renderer.getMetrics();
+    const measures = spyOn(ctx, 'measureText').mockReturnValue({
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: (overflow ? 2.5 : 1.5) * width,
+      actualBoundingBoxAscent: 12,
+      actualBoundingBoxDescent: 2,
+    } as TextMetrics);
+    const calls: unknown[][] = [];
+    spyOn(ctx, 'save').mockImplementation(() => calls.push(['save']));
+    spyOn(ctx, 'translate').mockImplementation((x, y) => calls.push(['translate', x, y]));
+    spyOn(ctx, 'scale').mockImplementation((x, y) => calls.push(['scale', x, y]));
+    spyOn(ctx, 'fillText').mockImplementation((...args) => calls.push(args));
+    spyOn(ctx, 'restore').mockImplementation(() => calls.push(['restore']));
+    renderer.render({ ...buffer, getGraphemeString: () => emoji });
+    expect(measures.mock.calls).toEqual([[emoji]]);
+    expect(calls).toEqual([
+      ['scale', 1, 1], // Device-pixel transform set at the start of the render.
+      ...(overflow
+        ? [
+            ['save'],
+            ['translate', 0, baseline - 1],
+            ['scale', 0.8, 0.8],
+            [emoji, 0, 0],
+            ['restore'],
+          ]
+        : [[emoji, 0, baseline]]),
+      ['R', 2 * width, baseline],
+      ['한', 3 * width, baseline],
+    ]);
+  }
+);
 
 test('restores cached Canvas2D styles after the cursor, bitmap reset and theme change', () => {
   const { renderer, ctx, cursor, buffer } = setup([
