@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0-beardr.6
+
+### Performance Improvements
+
+- Repaint only the clipped runs of dirty rows, and the Kitty images that overlap them, instead of the whole canvas while images are visible.
+- Cache emoji measurements per font and text, and skip the emoji pattern for CJK text.
+
 ## 0.4.0-beardr.5
 
 ### Bug Fixes
