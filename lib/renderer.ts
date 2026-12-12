@@ -31,6 +31,32 @@ import type { GhosttyCell, ILink } from './types';
 import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
 
 const EMOJI_PRESENTATION = /^(?:\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u;
+const EMOJI_METRICS_CACHE_LIMIT = 512;
+const BELOW_BACKGROUND_Z = -1073741824; // Kitty's extra background layer.
+
+/**
+ * Cheap pre-check for EMOJI_PRESENTATION. It only rejects blocks that hold
+ * wide CJK text and never contain an emoji, so it can never hide a real emoji.
+ */
+export function mayBeEmojiPresentation(char: string): boolean {
+  const c = char.codePointAt(0) ?? 0;
+  return !(
+    (c >= 0x3040 && c <= 0x3296) || // Kana, Bopomofo, Hangul jamo, enclosed CJK
+    (c >= 0x3400 && c <= 0x4dbf) || // CJK extension A
+    (c >= 0x4e00 && c <= 0x9fff) || // CJK unified ideographs
+    (c >= 0xac00 && c <= 0xd7a3) || // Hangul syllables
+    (c >= 0xf900 && c <= 0xfaff) || // CJK compatibility ideographs
+    (c >= 0xff01 && c <= 0xff60) || // Fullwidth forms
+    (c >= 0x20000 && c <= 0x3ffff) // CJK extensions B and later
+  );
+}
+
+interface EmojiInk {
+  left: number;
+  right: number;
+  ascent: number;
+  descent: number;
+}
 
 // Interface for objects that can be rendered
 export interface IRenderable {
@@ -179,6 +205,10 @@ export class CanvasRenderer {
   private graphicBitmapFailures = new Set<bigint>();
   private graphicBitmapBytes = 0;
   private retryGraphicBitmaps = false;
+  // Ink extents of emoji, keyed by font and text, so each is measured once.
+  private emojiInkCache = new Map<string, EmojiInk>();
+  private readonly fontLoadTarget?: EventTarget;
+  private readonly onFontsLoaded = (): void => this.emojiInkCache.clear();
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -262,6 +292,13 @@ export class CanvasRenderer {
     this.metrics = this.measureFont();
     this.updateFonts();
 
+    // A newly loaded face changes how emoji measure, so drop the cached extents.
+    const fonts = (canvas.ownerDocument as Document & { fonts?: EventTarget }).fonts;
+    if (typeof fonts?.addEventListener === 'function') {
+      this.fontLoadTarget = fonts;
+      fonts.addEventListener('loadingdone', this.onFontsLoaded);
+    }
+
     // Setup cursor blinking if enabled
     if (this.cursorBlink) {
       this.startCursorBlink();
@@ -303,12 +340,14 @@ export class CanvasRenderer {
     this.metrics = this.measureFont();
     this.customGlyphAtlas?.clear();
     this.customGlyphAtlas = undefined;
+    this.emojiInkCache.clear();
     this.needsRedraw = true;
   }
 
   private updateFonts(): void {
     const base = `${this.fontSize}px ${this.fontFamily}`;
     this.fonts = [base, `bold ${base}`, `italic ${base}`, `italic bold ${base}`];
+    this.emojiInkCache.clear();
   }
 
   private setFillStyle(style: string): void {
@@ -601,32 +640,12 @@ export class CanvasRenderer {
       }
     }
 
-    if (removedImages || (hasImages && rowsToRender.size)) {
+    if (removedImages) {
       this.ctx.clearRect(0, 0, dims.cols * this.metrics.width, dims.rows * this.metrics.height);
     }
     if (images?.length && buffer.graphics) {
       if (rowsToRender.size) {
-        // Clear and composite the full viewport when an image overlaps a dirty
-        // row. Redrawing only part of a translucent image would double its alpha.
-        const lines = Array.from({ length: dims.rows }, (_, y) => getLine(y));
-        for (let y = 0; y < dims.rows; y++) this.clearLine(y, dims.cols);
-        const visibleImages = images.filter((p) => this.isGraphicVisible(p, dims));
-        const visible = new Set(visibleImages.map((p) => p.generation));
-        const frame: GraphicBitmapFrame = { visible, visibleBytes: 0, deferred: new Set() };
-        for (const generation of visible) {
-          frame.visibleBytes += this.graphicBitmaps.get(generation)?.bytes ?? 0;
-        }
-        const belowBackground = -1073741824; // Kitty's extra background layer.
-        this.drawGraphics(visibleImages, buffer.graphics, frame, (z) => z < belowBackground);
-        lines.forEach((line, y) => line && this.renderLineBackgrounds(line, y));
-        this.drawGraphics(
-          visibleImages,
-          buffer.graphics,
-          frame,
-          (z) => z >= belowBackground && z < 0
-        );
-        lines.forEach((line, y) => line && this.renderLineText(line, y));
-        this.drawGraphics(visibleImages, buffer.graphics, frame, (z) => z >= 0);
+        this.renderRowsWithGraphics(images, buffer.graphics, rowsToRender, dims, getLine);
       }
     } else {
       for (let y = 0; y < dims.rows; y++) {
@@ -642,7 +661,7 @@ export class CanvasRenderer {
     // Link underlines are drawn during cell rendering (see renderCell)
 
     // Render cursor (only if we're at the bottom, not scrolled)
-    if (drawCursor && (hasImages ? rowsToRender.size : rowsToRender.has(cursor.y))) {
+    if (drawCursor && rowsToRender.has(cursor.y)) {
       this.renderCursor(cursor.x, cursor.y, getLine);
     }
     this.lastCursorDrawn = drawCursor;
@@ -661,6 +680,101 @@ export class CanvasRenderer {
     // This is critical - if we don't clear after a full redraw, the dirty
     // state persists and the next frame might not detect new changes properly.
     buffer.clearDirty();
+  }
+
+  /**
+   * Repaint only the runs of dirty rows when images are on screen. Each run is
+   * clipped, cleared and recomposited in layer order with just the images that
+   * overlap it, so translucent pixels are never blended twice. Rows next to a
+   * run contribute their text so glyphs overhanging into it survive the clear.
+   */
+  private renderRowsWithGraphics(
+    placements: readonly GraphicsPlacement[],
+    graphics: NonNullable<IRenderable['graphics']>,
+    rowsToRender: ReadonlySet<number>,
+    dims: { cols: number; rows: number },
+    getLine: (y: number) => GhosttyCell[] | null
+  ): void {
+    const visibleImages = placements.filter((p) => this.isGraphicVisible(p, dims));
+    const visible = new Set(visibleImages.map((p) => p.generation));
+    const frame: GraphicBitmapFrame = { visible, visibleBytes: 0, deferred: new Set() };
+    for (const generation of visible) {
+      frame.visibleBytes += this.graphicBitmaps.get(generation)?.bytes ?? 0;
+    }
+    const drawn = new Set<bigint>();
+    for (let y = 0; y < dims.rows; ) {
+      if (!rowsToRender.has(y)) {
+        y++;
+        continue;
+      }
+      const first = y;
+      while (y < dims.rows && rowsToRender.has(y)) y++;
+      this.renderGraphicsRun(first, y - 1, visibleImages, graphics, frame, drawn, dims, getLine);
+    }
+    // Keep the cache's recency order for visible images that needed no repaint.
+    for (const p of visibleImages) {
+      if (drawn.has(p.generation)) continue;
+      const bitmap = this.graphicBitmaps.get(p.generation);
+      if (!bitmap) continue;
+      this.graphicBitmaps.delete(p.generation);
+      this.graphicBitmaps.set(p.generation, bitmap);
+    }
+  }
+
+  private renderGraphicsRun(
+    first: number,
+    last: number,
+    visibleImages: readonly GraphicsPlacement[],
+    graphics: NonNullable<IRenderable['graphics']>,
+    frame: GraphicBitmapFrame,
+    drawn: Set<bigint>,
+    dims: { cols: number; rows: number },
+    getLine: (y: number) => GhosttyCell[] | null
+  ): void {
+    const ctx = this.ctx;
+    const whole = first === 0 && last === dims.rows - 1;
+    // Run edges are whole device pixels, so the clip has no antialiased seam.
+    const top = (first * this.cellHeightPx) / this.devicePixelRatio;
+    const height = ((last - first + 1) * this.cellHeightPx) / this.devicePixelRatio;
+    const width = dims.cols * this.metrics.width;
+    const topPx = first * this.cellHeightPx;
+    const bottomPx = (last + 1) * this.cellHeightPx;
+    const images = visibleImages.filter((p) => {
+      const imageTop = p.row * this.cellHeightPx + p.offsetY;
+      return imageTop < bottomPx && imageTop + p.height > topPx;
+    });
+    for (const p of images) drawn.add(p.generation);
+    const textFirst = Math.max(0, first - 1);
+    const textLast = Math.min(dims.rows - 1, last + 1);
+    const lines: (GhosttyCell[] | null)[] = [];
+    for (let y = textFirst; y <= textLast; y++) lines.push(getLine(y));
+
+    if (!whole) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, top, width, height);
+      ctx.clip();
+    }
+    try {
+      ctx.clearRect(0, top, width, height);
+      for (let y = first; y <= last; y++) this.clearLine(y, dims.cols);
+      this.drawGraphics(images, graphics, frame, (z) => z < BELOW_BACKGROUND_Z);
+      for (let y = first; y <= last; y++) {
+        const line = lines[y - textFirst];
+        if (line) this.renderLineBackgrounds(line, y);
+      }
+      this.drawGraphics(images, graphics, frame, (z) => z >= BELOW_BACKGROUND_Z && z < 0);
+      for (let y = textFirst; y <= textLast; y++) {
+        const line = lines[y - textFirst];
+        if (line) this.renderLineText(line, y);
+      }
+      this.drawGraphics(images, graphics, frame, (z) => z >= 0);
+    } finally {
+      if (!whole) {
+        ctx.restore();
+        this.fillStyle = this.activeFont = undefined;
+      }
+    }
   }
 
   private releaseGraphicBitmap(generation: bigint, bitmap: GraphicBitmap): void {
@@ -983,7 +1097,7 @@ export class CanvasRenderer {
           ? this.currentBuffer.getGraphemeString(y, x)
           : String.fromCodePoint(cell.codepoint || 32);
       const baselineY = cellY + this.metrics.baseline;
-      if (cell.width === 2 && EMOJI_PRESENTATION.test(char)) {
+      if (cell.width === 2 && mayBeEmojiPresentation(char) && EMOJI_PRESENTATION.test(char)) {
         this.drawEmojiInCell(char, cellX, baselineY, cellWidth);
       } else {
         this.ctx.fillText(char, cellX, baselineY);
@@ -1053,12 +1167,22 @@ export class CanvasRenderer {
 
   private drawEmojiInCell(text: string, x: number, baselineY: number, width: number): void {
     const ctx = this.ctx;
-    const {
-      actualBoundingBoxLeft: left,
-      actualBoundingBoxRight: right,
-      actualBoundingBoxAscent: ascent,
-      actualBoundingBoxDescent: descent,
-    } = ctx.measureText(text);
+    const key = `${this.activeFont ?? ctx.font}\n${text}`;
+    let ink = this.emojiInkCache.get(key);
+    if (!ink) {
+      const m = ctx.measureText(text);
+      ink = {
+        left: m.actualBoundingBoxLeft,
+        right: m.actualBoundingBoxRight,
+        ascent: m.actualBoundingBoxAscent,
+        descent: m.actualBoundingBoxDescent,
+      };
+      if (this.emojiInkCache.size >= EMOJI_METRICS_CACHE_LIMIT) {
+        this.emojiInkCache.delete(this.emojiInkCache.keys().next().value as string);
+      }
+      this.emojiInkCache.set(key, ink);
+    }
+    const { left, right, ascent, descent } = ink;
     if (left > 0 || right > width) {
       // Fit the ink uniformly, centering it horizontally while keeping its original vertical center.
       const inkWidth = left + right;
@@ -1385,6 +1509,8 @@ export class CanvasRenderer {
    * Cleanup resources
    */
   public dispose(): void {
+    this.fontLoadTarget?.removeEventListener('loadingdone', this.onFontsLoaded);
+    this.emojiInkCache.clear();
     this.customGlyphAtlas?.clear();
     this.clearGraphicBitmaps();
     this.stopCursorBlink();

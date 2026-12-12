@@ -8,7 +8,7 @@
 
 import { describe, expect, mock, spyOn, test } from 'bun:test';
 import { rgbCss } from './render-colors';
-import { CanvasRenderer, DEFAULT_THEME } from './renderer';
+import { CanvasRenderer, DEFAULT_THEME, mayBeEmojiPresentation } from './renderer';
 import type { SelectionManager } from './selection-manager';
 import { CellFlags, type GhosttyCell } from './types';
 
@@ -241,4 +241,99 @@ test('updates overlay fade and scrollback length without repainting clean termin
   renderer.render(buffer, false, 0, history, 0);
   expect(overlay.style.display).toBe('none');
   expect(getLine).not.toHaveBeenCalled();
+});
+
+const emojiCacheOf = (renderer: CanvasRenderer) =>
+  (renderer as unknown as { emojiInkCache: Map<string, unknown> }).emojiInkCache;
+
+describe('emoji measurement cache', () => {
+  const emoji = '✈️';
+  const inkOf = (width: number) =>
+    ({
+      actualBoundingBoxLeft: 0,
+      actualBoundingBoxRight: width,
+      actualBoundingBoxAscent: 12,
+      actualBoundingBoxDescent: 2,
+    }) as TextMetrics;
+  const emojiCell = (flags = 0) =>
+    cell({ codepoint: emoji.codePointAt(0), grapheme_len: 2, width: 2, flags });
+  const emojiLine = (flags = 0) => [
+    emojiCell(flags),
+    cell({ width: 0 }),
+    emojiCell(flags),
+    cell({ width: 0 }),
+  ];
+
+  test('measures each emoji once per font and keeps the fitted result stable', () => {
+    const { ctx, renderer, buffer } = setup([emojiLine(), emojiLine(CellFlags.BOLD)]);
+    const { width } = renderer.getMetrics();
+    const measures = spyOn(ctx, 'measureText').mockReturnValue(inkOf(2.5 * width));
+    const scales: number[] = [];
+    spyOn(ctx, 'scale').mockImplementation((x) => scales.push(x));
+    const source = { ...buffer, getGraphemeString: () => emoji };
+    renderer.render(source, true);
+    renderer.render(source, true);
+    expect(measures.mock.calls).toEqual([[emoji], [emoji]]); // Regular and bold fonts.
+    // The first scale call is the device-pixel transform; each emoji then fits at 0.8.
+    expect(scales.slice(1).every((scale) => scale === 0.8)).toBe(true);
+    expect(scales.length).toBeGreaterThan(4);
+  });
+
+  test('remeasures after font changes, remeasureFont() and loaded fonts, and unsubscribes', () => {
+    const fonts = new EventTarget();
+    Object.defineProperty(document, 'fonts', { value: fonts, configurable: true });
+    try {
+      const { ctx, renderer, buffer } = setup([emojiLine()]);
+      const measures = spyOn(ctx, 'measureText').mockReturnValue(inkOf(1));
+      const source = { ...buffer, getGraphemeString: () => emoji };
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(1);
+      renderer.setFontSize(16);
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(2);
+      renderer.setFontFamily('serif');
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(3);
+      renderer.remeasureFont();
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(4);
+      fonts.dispatchEvent(new Event('loadingdone'));
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(5);
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(5);
+      renderer.dispose();
+      expect(emojiCacheOf(renderer).size).toBe(0);
+      fonts.dispatchEvent(new Event('loadingdone'));
+      renderer.render(source, true);
+      expect(measures).toHaveBeenCalledTimes(5 + 1); // Not cleared by a disposed renderer.
+    } finally {
+      Reflect.deleteProperty(document, 'fonts');
+    }
+  });
+
+  test('bounds the number of cached emoji', () => {
+    const count = 600;
+    const line = Array.from({ length: count }, () => [emojiCell(), cell({ width: 0 })]).flat();
+    const { ctx, renderer, buffer } = setup([line]);
+    const measures = spyOn(ctx, 'measureText').mockReturnValue(inkOf(1));
+    let n = 0;
+    renderer.render({ ...buffer, getGraphemeString: () => `😀\u200d${n++ % count}` }, true);
+    expect(measures).toHaveBeenCalledTimes(count);
+    expect(emojiCacheOf(renderer).size).toBeLessThanOrEqual(512);
+  });
+
+  test('the code point pre-check never rejects text the emoji pattern accepts', () => {
+    const pattern = /^(?:\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u;
+    for (let code = 0; code <= 0x10ffff; code++) {
+      if (code >= 0xd800 && code <= 0xdfff) continue;
+      const char = String.fromCodePoint(code);
+      if (pattern.test(char) || pattern.test(`${char}\uFE0F`)) {
+        expect(mayBeEmojiPresentation(char)).toBe(true);
+      }
+    }
+    expect(mayBeEmojiPresentation('한')).toBe(false);
+    expect(mayBeEmojiPresentation('漢')).toBe(false);
+    expect(mayBeEmojiPresentation('😀')).toBe(true);
+  });
 });

@@ -464,6 +464,113 @@ describe('Kitty graphics', () => {
       draw.mockRestore();
     }
   });
+
+  test('repaints only clipped runs of dirty rows and the images that overlap them', () => {
+    term.resize(8, 10);
+    term.write(place(81) + '\x1b[5;1H');
+    renderer.render(term, true);
+    const { width, height } = renderer.getMetrics();
+    const draw = spyOn(ctx, 'drawImage');
+    const rect = spyOn(ctx, 'rect');
+    const clip = spyOn(ctx, 'clip');
+    const save = spyOn(ctx, 'save');
+    const restore = spyOn(ctx, 'restore');
+    try {
+      // Moving the cursor dirties its old and new rows (4 and 9) and their neighbors.
+      term.write('\x1b[10;1Hhi');
+      renderer.render(term);
+      expect(draw).not.toHaveBeenCalled(); // The distant image is left in place.
+      expect(rect.mock.calls).toEqual([
+        [0, 3 * height, 8 * width, 3 * height],
+        [0, 8 * height, 8 * width, 2 * height],
+      ]);
+      expect(clip).toHaveBeenCalledTimes(2);
+      expect(save).toHaveBeenCalledTimes(2);
+      expect(restore).toHaveBeenCalledTimes(2);
+
+      rect.mockClear();
+      term.write('\x1b[1;1Hhi');
+      renderer.render(term);
+      expect(rect.mock.calls).toEqual([
+        [0, 0, 8 * width, 2 * height],
+        [0, 8 * height, 8 * width, 2 * height],
+      ]);
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(draw.mock.calls[0]?.slice(5)).toEqual([0, 0, width, height]);
+
+      rect.mockClear();
+      draw.mockClear();
+      renderer.render(term, true);
+      expect(rect).not.toHaveBeenCalled(); // A full repaint needs no clip.
+      expect(draw).toHaveBeenCalledTimes(1);
+    } finally {
+      draw.mockRestore();
+      rect.mockRestore();
+      clip.mockRestore();
+      save.mockRestore();
+      restore.mockRestore();
+    }
+  });
+
+  test('keeps overhanging text of rows beside a repainted run and skips farther rows', () => {
+    term.write(place(82) + '\x1b[1;1HA\r\nB\r\nC\r\nD');
+    renderer.render(term, true);
+    const text = spyOn(ctx, 'fillText');
+    const clear = spyOn(ctx, 'clearRect');
+    try {
+      term.write('\x1b[4;1Hd');
+      renderer.render(term);
+      // Rows 2 and 3 repaint; row 1 only contributes glyphs overhanging into them.
+      expect(text.mock.calls.map(([glyph]) => glyph)).toEqual(['B', 'C', 'd']);
+      const { height } = renderer.getMetrics();
+      for (const [, y, , h] of clear.mock.calls) {
+        expect(y).toBeGreaterThanOrEqual(2 * height);
+        expect(y + h).toBeLessThanOrEqual(4 * height);
+      }
+    } finally {
+      text.mockRestore();
+      clear.mockRestore();
+    }
+  });
+
+  test('keeps cached bitmaps of images outside the repainted rows within the memory limit', () => {
+    const canvas = document.createElement('canvas');
+    const limited = new CanvasRenderer(canvas, { cursorBlink: false, kittyBitmapMemoryLimit: 16 });
+    const limitedCtx = canvas.getContext('2d')!;
+    const draw = spyOn(limitedCtx, 'drawImage');
+    const read = spyOn(term.graphics, 'getPixels');
+    try {
+      term.write(place(83) + '\x1b[4;1H' + place(84));
+      limited.render(term, true);
+      expect(draw).toHaveBeenCalledTimes(2);
+      const { height } = limited.getMetrics();
+      const bitmaps = draw.mock.calls.map(([source]) => source as HTMLCanvasElement);
+      const lowerIndex = draw.mock.calls.findIndex((call) => call[6] === 3 * height);
+      const [first, second] = [bitmaps[1 - lowerIndex], bitmaps[lowerIndex]];
+      expect(read).toHaveBeenCalledTimes(2);
+
+      draw.mockClear();
+      term.write('\x1b[4;2Hx');
+      limited.render(term);
+      expect(draw).toHaveBeenCalledTimes(1);
+      expect(draw.mock.calls[0]?.[0]).toBe(second);
+      expect(read).toHaveBeenCalledTimes(2); // Neither bitmap was released or uploaded again.
+      expect(first.width).toBe(1);
+      expect(second.width).toBe(1);
+
+      term.write(apc('a=d,d=i,i=84'));
+      limited.render(term);
+      expect(second.width).toBe(1); // Pixels stay cached until storage drops them.
+      term.write(apc('a=d,d=I,i=84'));
+      limited.render(term);
+      expect(second.width).toBe(0);
+      expect(first.width).toBe(1);
+    } finally {
+      read.mockRestore();
+      draw.mockRestore();
+      limited.dispose();
+    }
+  });
 });
 
 describe('Kitty graphics terminal configuration', () => {
