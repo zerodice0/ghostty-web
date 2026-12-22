@@ -44,6 +44,10 @@ import {
   type ILinkProvider,
 } from './types';
 
+// A timed frame is requested this early, so that it is never presented later
+// than a loop that draws every frame would present it.
+const FRAME_LEAD_MS = 20;
+
 // ============================================================================
 // Terminal Class
 // ============================================================================
@@ -83,6 +87,10 @@ export class Terminal implements ITerminalCore {
   private currentHoveredLink?: ILink;
   private mouseMoveThrottleTimeout?: number;
   private pendingMouseMove?: MouseEvent;
+  // Cell of the last link lookup; unset once its answer may have changed.
+  private hoverCell?: { x: number; y: number };
+  // Numbers the link lookups, so that only the newest answer is applied.
+  private hoverLookup = 0;
 
   // Event emitters
   private dataEmitter = new EventEmitter<string>();
@@ -109,6 +117,8 @@ export class Terminal implements ITerminalCore {
   private isOpen = false;
   private isDisposed = false;
   private animationFrameId?: number;
+  private frameTimer?: ReturnType<typeof setTimeout>;
+  private isRendering = false;
   private writeQueue: Uint8Array[] = [];
   private awaitingEcho = false;
 
@@ -122,7 +132,7 @@ export class Terminal implements ITerminalCore {
   private currentTitle: string = '';
 
   // Phase 2: Viewport and scrolling state
-  public viewportY: number = 0; // Top line of viewport in scrollback buffer (0 = at bottom, can be fractional during smooth scroll)
+  private viewportOffset = 0; // Read and written through the viewportY accessor
   private targetViewportY: number = 0; // Target viewport position for smooth scrolling
   private scrollAnimationStartTime?: number;
   private scrollAnimationStartY?: number;
@@ -137,7 +147,7 @@ export class Terminal implements ITerminalCore {
 
   // Scrollbar visibility/auto-hide state
   private scrollbarVisible: boolean = false;
-  private scrollbarOpacity: number = 0;
+  private scrollbarAlpha = 0; // Read and written through the scrollbarOpacity accessor
   private scrollbarHideTimeout?: number;
   private readonly SCROLLBAR_HIDE_DELAY_MS = 1500; // Hide after 1.5 seconds
   private readonly SCROLLBAR_FADE_DURATION_MS = 200; // 200ms fade animation
@@ -187,6 +197,68 @@ export class Terminal implements ITerminalCore {
 
     // Initialize buffer API
     this.buffer = new BufferNamespace(this);
+  }
+
+  // ==========================================================================
+  // Frame Scheduling
+  // ==========================================================================
+
+  /**
+   * Request one repaint on the next animation frame. Changes made through this
+   * terminal, its renderer or wasmTerm already do so.
+   */
+  public invalidate = (): void => {
+    if (this.isDisposed || !this.isOpen || this.animationFrameId !== undefined) return;
+    this.animationFrameId = requestAnimationFrame(this.renderFrame);
+  };
+
+  /** Top line of viewport in scrollback (0 = at bottom, fractional during smooth scroll). */
+  public get viewportY(): number {
+    return this.viewportOffset;
+  }
+
+  public set viewportY(value: number) {
+    if (value === this.viewportOffset) return;
+    this.viewportOffset = value;
+    this.handleContentChange();
+  }
+
+  private get scrollbarOpacity(): number {
+    return this.scrollbarAlpha;
+  }
+
+  private set scrollbarOpacity(value: number) {
+    if (value === this.scrollbarAlpha) return;
+    this.scrollbarAlpha = value;
+    this.invalidate();
+  }
+
+  /** The cells under the pointer and on the canvas may have changed. */
+  private handleContentChange = (): void => {
+    this.hoverCell = undefined;
+    this.invalidate();
+  };
+
+  /** Renderer requests made by our own render call need no further frame. */
+  private handleRenderRequest = (): void => {
+    if (!this.isRendering) this.invalidate();
+  };
+
+  /** Draw again for a change that no event will announce. */
+  private scheduleTimedFrame(delay: number | undefined): void {
+    if (this.frameTimer !== undefined) {
+      clearTimeout(this.frameTimer);
+      this.frameTimer = undefined;
+    }
+    if (delay === undefined) return;
+    if (delay <= FRAME_LEAD_MS) {
+      this.invalidate();
+    } else {
+      this.frameTimer = setTimeout(() => {
+        this.frameTimer = undefined;
+        this.invalidate();
+      }, delay - FRAME_LEAD_MS);
+    }
   }
 
   // ==========================================================================
@@ -253,6 +325,7 @@ export class Terminal implements ITerminalCore {
         this.resize(this.options.cols, this.options.rows);
         break;
     }
+    this.invalidate();
   }
 
   /**
@@ -398,6 +471,7 @@ export class Terminal implements ITerminalCore {
       // Create WASM terminal with current dimensions and config
       const config = this.buildWasmConfig();
       this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
+      this.wasmTerm.onChange = this.handleContentChange;
 
       // Create canvas element
       this.canvas = document.createElement('canvas');
@@ -480,6 +554,7 @@ export class Terminal implements ITerminalCore {
         },
         scrollbar
       );
+      this.renderer.onRenderRequest = this.handleRenderRequest;
 
       // Size canvas to terminal dimensions (use renderer.resize for proper DPI scaling)
       this.renderer.resize(this.cols, this.rows, this.wasmTerm.graphics);
@@ -569,6 +644,9 @@ export class Terminal implements ITerminalCore {
       parent.addEventListener('mousemove', this.handleMouseMove);
       parent.addEventListener('mouseleave', this.handleMouseLeave);
       parent.addEventListener('click', this.handleClick);
+      // focus and blur do not bubble; capture those of the textarea too.
+      parent.addEventListener('focus', this.invalidate, true);
+      parent.addEventListener('blur', this.invalidate, true);
 
       // Setup document-level mouseup for scrollbar drag (so drag works even outside canvas)
       document.addEventListener('mouseup', this.handleMouseUp);
@@ -579,7 +657,7 @@ export class Terminal implements ITerminalCore {
 
       // Initialize the native viewport for synchronous readers without drawing.
       this.wasmTerm.update();
-      this.startRenderLoop();
+      this.invalidate();
 
       // The parent is contenteditable too. On touch devices focus neither input
       // automatically, so an unrelated tap cannot bring up the keyboard.
@@ -778,6 +856,8 @@ export class Terminal implements ITerminalCore {
     }
     const config = this.buildWasmConfig();
     this.wasmTerm = this.ghostty!.createTerminal(this.cols, this.rows, config);
+    this.wasmTerm.onChange = this.handleContentChange;
+    this.handleContentChange();
 
     // Set geometry before the next write. The fresh native viewport is dirty.
     this.renderer!.resize(this.cols, this.rows, this.wasmTerm.graphics);
@@ -833,6 +913,7 @@ export class Terminal implements ITerminalCore {
       })
     );
     this.positionCompositionView();
+    this.invalidate();
   }
 
   private positionCompositionView(cursor = this.wasmTerm?.getCursor()): void {
@@ -993,6 +1074,7 @@ export class Terminal implements ITerminalCore {
       throw new Error('Terminal must be opened before registering link providers');
     }
     this.linkDetector.registerProvider(provider);
+    this.hoverCell = undefined;
   }
 
   // ==========================================================================
@@ -1193,8 +1275,8 @@ export class Terminal implements ITerminalCore {
     this.isDisposed = true;
     this.isOpen = false;
 
-    // Stop render loop and clear write queue
-    this.cancelRenderLoop();
+    // Cancel pending frames and clear write queue
+    this.cancelPendingFrame();
     this.writeQueue.length = 0;
 
     // Stop smooth scroll animation
@@ -1235,11 +1317,9 @@ export class Terminal implements ITerminalCore {
   // Private Methods
   // ==========================================================================
 
-  /**
-   * Cancel the render loop
-   */
-  private cancelRenderLoop(): void {
-    if (this.animationFrameId) {
+  private cancelPendingFrame(): void {
+    this.scheduleTimedFrame(undefined);
+    if (this.animationFrameId !== undefined) {
       cancelAnimationFrame(this.animationFrameId);
       this.animationFrameId = undefined;
     }
@@ -1257,38 +1337,32 @@ export class Terminal implements ITerminalCore {
 
   private renderNow(forceAll: boolean): boolean {
     if (!this.renderer || !this.wasmTerm) return false;
+    this.isRendering = true;
     try {
       this.renderer.render(this.wasmTerm, forceAll, this.viewportY, this, this.scrollbarOpacity);
+      this.scheduleTimedFrame(this.renderer.getNextFrameDelay());
       return true;
     } catch (error) {
       // A failed composition can leave only part of the canvas repainted.
       this.renderer.invalidate();
       console.error('Terminal render failed:', error);
+      this.invalidate(); // Retry on the next frame.
       return false;
+    } finally {
+      this.isRendering = false;
     }
   }
 
-  /**
-   * Start the render loop
-   */
-  private startRenderLoop(): void {
-    if (this.animationFrameId) return; // already running
-    const loop = () => {
-      if (this.isDisposed || !this.isOpen) return;
-      try {
-        if (!this.renderNow(false)) return;
-        const cursor = this.wasmTerm!.getCursor();
-        if (this.compositionView?.textContent) this.positionCompositionView(cursor);
-        if (cursor.y !== this.lastCursorY) {
-          this.lastCursorY = cursor.y;
-          this.cursorMoveEmitter.fire();
-        }
-      } finally {
-        if (!this.isDisposed && this.isOpen) this.animationFrameId = requestAnimationFrame(loop);
-      }
-    };
-    this.animationFrameId = requestAnimationFrame(loop);
-  }
+  private renderFrame = (): void => {
+    this.animationFrameId = undefined;
+    if (this.isDisposed || !this.isOpen || !this.renderNow(false)) return;
+    const cursor = this.wasmTerm!.getCursor();
+    if (this.compositionView?.textContent) this.positionCompositionView(cursor);
+    if (cursor.y !== this.lastCursorY) {
+      this.lastCursorY = cursor.y;
+      this.cursorMoveEmitter.fire();
+    }
+  };
 
   /**
    * Get a line from native WASM scrollback buffer
@@ -1352,6 +1426,8 @@ export class Terminal implements ITerminalCore {
       this.element.removeEventListener('mousemove', this.handleMouseMove);
       this.element.removeEventListener('mouseleave', this.handleMouseLeave);
       this.element.removeEventListener('click', this.handleClick);
+      this.element.removeEventListener('focus', this.invalidate, true);
+      this.element.removeEventListener('blur', this.invalidate, true);
 
       // Remove contenteditable and accessibility attributes added in open()
       this.element.removeAttribute('contenteditable');
@@ -1445,6 +1521,9 @@ export class Terminal implements ITerminalCore {
     const x = Math.floor((e.clientX - rect.left) / this.renderer.charWidth);
     const y = Math.floor((e.clientY - rect.top) / this.renderer.charHeight);
 
+    if (this.hoverCell?.x === x && this.hoverCell.y === y) return;
+    this.hoverCell = { x, y };
+
     // Get hyperlink_id directly from the cell at this position
     // Must account for viewportY (scrollback position)
     const viewportRow = y; // Row in the viewport (0 to rows-1)
@@ -1481,10 +1560,8 @@ export class Terminal implements ITerminalCore {
     // Update renderer for underline rendering
     const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
     if (hyperlinkId !== previousHyperlinkId) {
+      // Repaints on the next frame; no need to force a render here
       this.renderer.setHoveredHyperlinkId(hyperlinkId);
-
-      // The 60fps render loop will pick up the change automatically
-      // No need to force a render - this keeps performance smooth
     }
 
     // Check if there's a link at this position (for click handling and cursor)
@@ -1513,9 +1590,11 @@ export class Terminal implements ITerminalCore {
     }
 
     // Make async call non-blocking - don't await
+    const lookup = ++this.hoverLookup;
     this.linkDetector
       .getLinkAt(x, bufferRow)
       .then((link) => {
+        if (lookup !== this.hoverLookup) return; // The pointer has moved on
         // Update hover state for cursor changes and click handling
         if (link !== this.currentHoveredLink) {
           // Notify old link we're leaving
@@ -1567,6 +1646,7 @@ export class Terminal implements ITerminalCore {
         }
       })
       .catch((err) => {
+        if (lookup === this.hoverLookup) this.hoverCell = undefined;
         console.warn('Link detection error:', err);
       });
   }
@@ -1575,13 +1655,14 @@ export class Terminal implements ITerminalCore {
    * Handle mouse leave to clear link hover
    */
   private handleMouseLeave = (): void => {
+    this.hoverCell = undefined;
+    this.hoverLookup++; // A late answer must not restore the hover
+
     // Clear hyperlink underline
     if (this.renderer && this.wasmTerm) {
       const previousHyperlinkId = (this.renderer as any).hoveredHyperlinkId || 0;
       if (previousHyperlinkId > 0) {
         this.renderer.setHoveredHyperlinkId(0);
-
-        // The 60fps render loop will pick up the change automatically
       }
       // Clear regex link underline
       this.renderer.setHoveredLinkRange(null);

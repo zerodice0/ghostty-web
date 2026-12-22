@@ -271,6 +271,14 @@ export class GhosttyTerminal {
   /** Cell pool for zero-allocation rendering */
   private cellPool: GhosttyCell[] = [];
 
+  /** Called after write() or resize(), the only ways screen contents change. */
+  onChange?: () => void;
+
+  // getViewport() reuses the pool until the screen changes. A parse is only
+  // reusable once update() has synced the colors and size it is read with.
+  private stateSynced = false;
+  private viewportFresh = false;
+
   constructor(
     exports: GhosttyWasmExports,
     memory: WebAssembly.Memory,
@@ -358,6 +366,7 @@ export class GhosttyTerminal {
     new Uint8Array(this.memory.buffer).set(bytes, ptr);
     this.exports.ghostty_web_terminal_write(this.handle, ptr, bytes.length);
     this.exports.ghostty_wasm_free_u8_array(ptr, bytes.length);
+    this.handleScreenChange();
   }
 
   resize(cols: number, rows: number): void {
@@ -367,6 +376,12 @@ export class GhosttyTerminal {
     this.exports.ghostty_web_terminal_resize(this.handle, cols, rows);
     this.invalidateBuffers();
     this.initCellPool();
+    this.handleScreenChange();
+  }
+
+  private handleScreenChange(): void {
+    this.stateSynced = this.viewportFresh = false;
+    this.onChange?.();
   }
 
   readonly graphics: GraphicsReader;
@@ -398,6 +413,7 @@ export class GhosttyTerminal {
    * Safe to call multiple times - dirty state persists until markClean().
    */
   update(): DirtyState {
+    this.stateSynced = true;
     return this.exports.ghostty_web_render_state_update(this.handle) as DirtyState;
   }
 
@@ -460,6 +476,7 @@ export class GhosttyTerminal {
    * Returns a reusable cell array (zero allocation after warmup).
    */
   getViewport(): GhosttyCell[] {
+    if (this.viewportFresh) return this.cellPool;
     const totalCells = this._cols * this._rows;
     const neededSize = totalCells * GhosttyTerminal.CELL_SIZE;
 
@@ -483,6 +500,7 @@ export class GhosttyTerminal {
 
     // Parse cells into pool (reuses existing objects)
     this.parseCellsIntoPool(this.viewportBufferPtr, totalCells);
+    this.viewportFresh = this.stateSynced;
     return this.cellPool;
   }
 

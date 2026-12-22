@@ -26,7 +26,7 @@ import {
   parseCanvasRgb,
   rgbCss,
 } from './render-colors';
-import type { SelectionManager } from './selection-manager';
+import type { SelectionCoordinates, SelectionManager } from './selection-manager';
 import type { GhosttyCell, ILink } from './types';
 import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
 
@@ -51,6 +51,34 @@ export function mayBeEmojiPresentation(char: string): boolean {
   );
 }
 
+function rowSelectionUnchanged(
+  previous: SelectionCoordinates | null,
+  current: SelectionCoordinates | null,
+  row: number
+): boolean {
+  const was = previous !== null && row >= previous.startRow && row <= previous.endRow;
+  const will = current !== null && row >= current.startRow && row <= current.endRow;
+  if (!was || !will) return was === will;
+  return (
+    (row === previous.startRow ? previous.startCol : 0) ===
+      (row === current.startRow ? current.startCol : 0) &&
+    (row === previous.endRow ? previous.endCol : Number.POSITIVE_INFINITY) ===
+      (row === current.endRow ? current.endCol : Number.POSITIVE_INFINITY)
+  );
+}
+
+function rowHyperlinkIds(line: readonly GhosttyCell[]): number[] | undefined {
+  let ids: number[] | undefined;
+  for (const cell of line) {
+    const id = cell.hyperlink_id;
+    if (id && !ids?.includes(id)) {
+      ids ??= [];
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
 interface EmojiInk {
   left: number;
   right: number;
@@ -73,7 +101,12 @@ export interface IRenderable {
     GraphicsReader,
     'prepare' | 'getPlacements' | 'getPixels' | 'getMaxDimension' | 'rememberBitmapFailure'
   > &
-    Partial<Pick<GraphicsReader, 'getStorageGeneration' | 'getImageGeneration' | 'setCellSize'>>;
+    Partial<
+      Pick<
+        GraphicsReader,
+        'getStorageGeneration' | 'getImageGeneration' | 'setCellSize' | 'getNextFrameTime'
+      >
+    >;
   /**
    * Get the full grapheme string for a cell at (row, col).
    * For cells with grapheme_len > 0, this returns all codepoints combined.
@@ -208,7 +241,20 @@ export class CanvasRenderer {
   // Ink extents of emoji, keyed by font and text, so each is measured once.
   private emojiInkCache = new Map<string, EmojiInk>();
   private readonly fontLoadTarget?: EventTarget;
-  private readonly onFontsLoaded = (): void => this.emojiInkCache.clear();
+  private readonly onFontsLoaded = (): void => {
+    this.emojiInkCache.clear();
+    this.needsRedraw = true;
+    this.requestRender();
+  };
+  private readonly onContextRestored = (): void => {
+    // A restored context has default state and blank pixels, as may our offscreen canvases.
+    this.customGlyphAtlas?.clear();
+    this.clearGraphicBitmaps();
+    this.resize(this.canvas.width / this.cellWidthPx, this.canvas.height / this.cellHeightPx);
+  };
+
+  /** Set by the frame scheduler; called after every change that needs another frame. */
+  public onRenderRequest?: () => void;
 
   // Viewport tracking (for scrolling)
   private lastViewportY: number = 0;
@@ -219,12 +265,11 @@ export class CanvasRenderer {
   // Selection manager (for rendering selection)
   private selectionManager?: SelectionManager;
   // Cached selection coordinates for current render pass (viewport-relative)
-  private currentSelectionCoords: {
-    startCol: number;
-    startRow: number;
-    endCol: number;
-    endRow: number;
-  } | null = null;
+  private currentSelectionCoords: SelectionCoordinates | null = null;
+  private previousSelectionCoords: SelectionCoordinates | null = null;
+
+  // Hyperlink ids of each viewport row, as of the last time it was read for drawing.
+  private rowHyperlinks: (number[] | undefined)[] = [];
 
   // Link rendering state
   private hoveredHyperlinkId: number = 0;
@@ -298,6 +343,7 @@ export class CanvasRenderer {
       this.fontLoadTarget = fonts;
       fonts.addEventListener('loadingdone', this.onFontsLoaded);
     }
+    canvas.addEventListener('contextrestored', this.onContextRestored);
 
     // Setup cursor blinking if enabled
     if (this.cursorBlink) {
@@ -342,6 +388,7 @@ export class CanvasRenderer {
     this.customGlyphAtlas = undefined;
     this.emojiInkCache.clear();
     this.needsRedraw = true;
+    this.requestRender();
   }
 
   private updateFonts(): void {
@@ -442,6 +489,7 @@ export class CanvasRenderer {
     // Fill background after resize
     this.setFillStyle(this.theme.background);
     this.ctx.fillRect(0, 0, cssWidth, cssHeight);
+    this.requestRender();
   }
 
   // ==========================================================================
@@ -458,6 +506,8 @@ export class CanvasRenderer {
     scrollbackProvider?: IScrollbackProvider,
     scrollbarOpacity: number = 1
   ): void {
+    // A caller other than the frame scheduler may draw another view over its own.
+    this.requestRender();
     // Store buffer reference for grapheme lookups in renderCell
     this.currentBuffer = buffer;
 
@@ -468,8 +518,7 @@ export class CanvasRenderer {
     const scrollbackLength = scrollbackProvider ? scrollbackProvider.getScrollbackLength() : 0;
     const historyRows = Math.min(scrollbackLength, Math.floor(viewportY));
     let viewport: readonly GhosttyCell[] | undefined;
-    const getLine = (y: number): GhosttyCell[] | null => {
-      if (y < 0 || y >= dims.rows) return null;
+    const readLine = (y: number): GhosttyCell[] | null => {
       if (y < historyRows && scrollbackProvider) {
         return scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y);
       }
@@ -480,6 +529,12 @@ export class CanvasRenderer {
       viewport ??= buffer.getViewport();
       const start = row * dims.cols;
       return viewport.slice(start, start + dims.cols);
+    };
+    const getLine = (y: number): GhosttyCell[] | null => {
+      if (y < 0 || y >= dims.rows) return null;
+      const line = readLine(y);
+      this.rowHyperlinks[y] = line ? rowHyperlinkIds(line) : undefined;
+      return line;
     };
     const images = buffer.graphics?.getPlacements(historyRows);
     const hasImages = Boolean(images?.length);
@@ -544,52 +599,36 @@ export class CanvasRenderer {
     // This is used by isInSelection() to determine if a cell needs selection colors
     this.currentSelectionCoords = hasSelection ? this.selectionManager!.getSelectionCoords() : null;
 
-    // Mark current selection rows for redraw (includes programmatic selections)
-    if (this.currentSelectionCoords) {
-      const coords = this.currentSelectionCoords;
-      for (let row = coords.startRow; row <= coords.endRow; row++) {
-        selectionRows.add(row);
-      }
-    }
-
-    // Always mark dirty selection rows for redraw (to clear old overlay)
-    if (this.selectionManager) {
-      const dirtyRows = this.selectionManager.getDirtySelectionRows();
-      if (dirtyRows.size > 0) {
-        for (const row of dirtyRows) {
+    // Repaint only the rows whose highlighted columns differ from the last render.
+    const previousSelection = this.previousSelectionCoords;
+    this.previousSelectionCoords = this.currentSelectionCoords;
+    if (previousSelection || this.currentSelectionCoords) {
+      for (let row = 0; row < dims.rows; row++) {
+        if (!rowSelectionUnchanged(previousSelection, this.currentSelectionCoords, row)) {
           selectionRows.add(row);
         }
-        // Clear the dirty rows tracking after marking for redraw
-        this.selectionManager.clearDirtySelectionRows();
       }
+    }
+    // The comparison above covers the rows the manager tracks; just reset them.
+    if (this.selectionManager?.getDirtySelectionRows().size) {
+      this.selectionManager.clearDirtySelectionRows();
     }
 
     // Track rows with hyperlinks that need redraw when hover changes
     const hyperlinkRows = new Set<number>();
-    const hyperlinkChanged = this.hoveredHyperlinkId !== this.previousHoveredHyperlinkId;
     const linkRangeChanged = this.hoveredLinkRange !== this.previousHoveredLinkRange;
 
-    if (hyperlinkChanged) {
-      // Find rows containing the old or new hovered hyperlink
-      // Must check the correct buffer based on viewportY (scrollback vs screen)
+    if (this.hoveredHyperlinkId !== this.previousHoveredHyperlinkId) {
+      // Rows that changed since they were read are dirty and repaint anyway.
+      const { hoveredHyperlinkId, previousHoveredHyperlinkId } = this;
       for (let y = 0; y < dims.rows; y++) {
-        const line = getLine(y);
-
-        if (line) {
-          for (const cell of line) {
-            if (
-              cell.hyperlink_id &&
-              (cell.hyperlink_id === this.hoveredHyperlinkId ||
-                cell.hyperlink_id === this.previousHoveredHyperlinkId)
-            ) {
-              hyperlinkRows.add(y);
-              break; // Found hyperlink in this row
-            }
-          }
+        const ids = this.rowHyperlinks[y];
+        if (ids?.some((id) => id === hoveredHyperlinkId || id === previousHoveredHyperlinkId)) {
+          hyperlinkRows.add(y);
         }
       }
       // Update previous state
-      this.previousHoveredHyperlinkId = this.hoveredHyperlinkId;
+      this.previousHoveredHyperlinkId = hoveredHyperlinkId;
     }
 
     // Track rows affected by link range changes (for regex URLs)
@@ -1258,7 +1297,7 @@ export class CanvasRenderer {
     // xterm.js uses ~530ms blink interval
     this.cursorBlinkInterval = window.setInterval(() => {
       this.cursorVisible = !this.cursorVisible;
-      // Note: Render loop should redraw cursor line automatically
+      this.requestRender();
     }, 530);
   }
 
@@ -1282,6 +1321,7 @@ export class CanvasRenderer {
     this.customGlyphAtlas?.clear();
     this.updateThemeColors();
     this.needsRedraw = true;
+    this.requestRender();
   }
 
   public setLineHeight(value: number): void {
@@ -1293,6 +1333,7 @@ export class CanvasRenderer {
     this.minimumContrastRatio = normalizeContrastRatio(value);
     this.contrastCache.clear();
     this.needsRedraw = true;
+    this.requestRender();
   }
 
   /**
@@ -1320,6 +1361,7 @@ export class CanvasRenderer {
     if (this.cursorStyle === style) return;
     this.cursorStyle = style;
     this.cursorStyleChanged = true;
+    this.requestRender();
   }
 
   /**
@@ -1333,6 +1375,7 @@ export class CanvasRenderer {
       this.cursorBlink = false;
       this.stopCursorBlink();
     }
+    this.requestRender();
   }
 
   /**
@@ -1420,6 +1463,26 @@ export class CanvasRenderer {
    */
   public setSelectionManager(manager: SelectionManager): void {
     this.selectionManager = manager;
+    this.requestRender();
+  }
+
+  /** Ask the frame scheduler for a repaint. */
+  public requestRender(): void {
+    this.onRenderRequest?.();
+  }
+
+  /**
+   * Milliseconds until the last rendered buffer may change without a request:
+   * 0 for the next frame, undefined when nothing is pending.
+   */
+  public getNextFrameDelay(): number | undefined {
+    if (this.retryGraphicBitmaps) return 0;
+    const graphics = this.previousGraphics;
+    if (!graphics) return;
+    // An external graphics source cannot say when its images change.
+    if (!graphics.getNextFrameTime) return 0;
+    const time = graphics.getNextFrameTime();
+    if (time !== undefined) return Math.max(0, time - performance.now());
   }
 
   /**
@@ -1456,7 +1519,9 @@ export class CanvasRenderer {
    * Set the currently hovered hyperlink ID for rendering underlines
    */
   public setHoveredHyperlinkId(hyperlinkId: number): void {
+    if (hyperlinkId === this.hoveredHyperlinkId) return;
     this.hoveredHyperlinkId = hyperlinkId;
+    this.requestRender();
   }
 
   /**
@@ -1471,7 +1536,9 @@ export class CanvasRenderer {
       endY: number;
     } | null
   ): void {
+    if (range === this.hoveredLinkRange) return;
     this.hoveredLinkRange = range;
+    this.requestRender();
   }
 
   /**
@@ -1493,6 +1560,7 @@ export class CanvasRenderer {
     this.needsRedraw = true;
     this.fillStyle = this.activeFont = undefined;
     this.ctx.globalAlpha = 1;
+    this.requestRender();
   }
 
   /** Clear entire canvas. */
@@ -1503,6 +1571,7 @@ export class CanvasRenderer {
     this.needsRedraw = true;
     this.setFillStyle(this.theme.background);
     this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    this.requestRender();
   }
 
   /**
@@ -1510,6 +1579,7 @@ export class CanvasRenderer {
    */
   public dispose(): void {
     this.fontLoadTarget?.removeEventListener('loadingdone', this.onFontsLoaded);
+    this.canvas.removeEventListener('contextrestored', this.onContextRestored);
     this.emojiInkCache.clear();
     this.customGlyphAtlas?.clear();
     this.clearGraphicBitmaps();

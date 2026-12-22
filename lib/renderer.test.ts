@@ -145,6 +145,24 @@ test('redraws both old and new cursor rows and adjacent overflow rows, then idle
   expect(getLine).not.toHaveBeenCalled();
 });
 
+test('repaints only the rows whose selection changed', () => {
+  const { renderer, buffer, getLine } = setup(Array.from({ length: 10 }, () => [cell()]));
+  let endRow = 3;
+  renderer.setSelectionManager({
+    hasSelection: () => true,
+    getSelectionCoords: () => ({ startRow: 2, endRow, startCol: 0, endCol: 0 }),
+    getDirtySelectionRows: () => new Set<number>(),
+  } as SelectionManager);
+  renderer.render(buffer);
+  getLine.mockClear();
+  renderer.render(buffer);
+  expect(getLine).not.toHaveBeenCalled();
+  endRow = 5;
+  renderer.render(buffer);
+  // Row 2 kept its highlight; rows 3 to 5 changed and bring their neighbors.
+  expect(getLine.mock.calls.map(([y]) => y)).toEqual([2, 3, 4, 5, 6]);
+});
+
 test.each([true, false])(
   'fits only overflowing emoji while leaving neighboring text alone (%s)',
   (overflow) => {

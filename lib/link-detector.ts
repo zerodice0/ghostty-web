@@ -17,8 +17,10 @@ export class LinkDetector {
   // Cache links by position range: `r${row}:${startX}-${endX}`
   private linkCache = new Map<string, ILink>();
 
-  // Track which rows have been scanned to avoid redundant provider calls
-  private scannedRows = new Set<number>();
+  // One scan per row, shared by lookups that arrive while providers still run
+  private rowScans = new Map<number, Promise<ILink[]>>();
+  // Counts invalidations, so that a scan started before one is not cached
+  private generation = 0;
 
   // Terminal instance for buffer access
   constructor(private terminal: ITerminalForLinkDetector) {}
@@ -56,9 +58,16 @@ export class LinkDetector {
     }
 
     // Slow path: scan this row if not already scanned
-    if (!this.scannedRows.has(row)) {
-      await this.scanRow(row);
+    let scan = this.rowScans.get(row);
+    if (!scan) {
+      scan = this.scanRow(row);
+      // Only the lookup that started a failed scan reports the failure.
+      this.rowScans.set(
+        row,
+        scan.catch(() => [])
+      );
     }
+    const links = await scan;
 
     // Check cache again after scanning
     for (const link of this.linkCache.values()) {
@@ -67,15 +76,15 @@ export class LinkDetector {
       }
     }
 
-    return undefined;
+    // An invalidated scan was not cached; still answer the lookup that waited for it
+    return links.find((link) => this.isPositionInLink(col, row, link));
   }
 
   /**
    * Scan a row for links using all registered providers
    */
-  private async scanRow(row: number): Promise<void> {
-    this.scannedRows.add(row);
-
+  private async scanRow(row: number): Promise<ILink[]> {
+    const generation = this.generation;
     const allLinks: ILink[] = [];
 
     // Query all providers
@@ -90,9 +99,12 @@ export class LinkDetector {
     }
 
     // Cache all discovered links
-    for (const link of allLinks) {
-      this.cacheLink(link);
+    if (generation === this.generation) {
+      for (const link of allLinks) {
+        this.cacheLink(link);
+      }
     }
+    return allLinks;
   }
 
   /**
@@ -145,8 +157,9 @@ export class LinkDetector {
    * Should be called on terminal write, resize, or clear
    */
   invalidateCache(): void {
+    this.generation++;
     this.linkCache.clear();
-    this.scannedRows.clear();
+    this.rowScans.clear();
   }
 
   /**
@@ -154,9 +167,10 @@ export class LinkDetector {
    * Used when only part of the terminal changed
    */
   invalidateRows(startRow: number, endRow: number): void {
+    this.generation++;
     // Remove scanned markers
     for (let row = startRow; row <= endRow; row++) {
-      this.scannedRows.delete(row);
+      this.rowScans.delete(row);
     }
 
     // Remove cached links in this range
@@ -183,7 +197,7 @@ export class LinkDetector {
    */
   dispose(): void {
     this.linkCache.clear();
-    this.scannedRows.clear();
+    this.rowScans.clear();
 
     // Dispose all providers
     for (const provider of this.providers) {

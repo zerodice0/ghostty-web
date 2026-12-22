@@ -3198,6 +3198,235 @@ describe('Frame scheduling', () => {
   });
 });
 
+describe('Demand-driven frames', () => {
+  /** Replaces rAF with a queue, and opens a settled terminal. */
+  async function openWithFakeFrames(options: Parameters<typeof createIsolatedTerminal>[0]) {
+    const queue = new Map<number, FrameRequestCallback>();
+    let nextId = 1;
+    const request = spyOn(globalThis, 'requestAnimationFrame').mockImplementation((callback) => {
+      queue.set(nextId, callback);
+      return nextId++ as never;
+    });
+    const cancel = spyOn(globalThis, 'cancelAnimationFrame').mockImplementation((id) => {
+      queue.delete(id as unknown as number);
+    });
+    const run = () => {
+      const batch = [...queue.values()];
+      queue.clear();
+      for (const callback of batch) callback(0);
+    };
+    const term = await createIsolatedTerminal(options);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    term.open(container);
+    run();
+    const close = () => {
+      term.dispose();
+      container.remove();
+      request.mockRestore();
+      cancel.mockRestore();
+    };
+    return { term, container, run, close, pending: () => queue.size };
+  }
+
+  const move = (term: Terminal, col: number, row: number) => {
+    const { charWidth, charHeight } = term.renderer!;
+    (term as any).processMouseMove(
+      new MouseEvent('mousemove', {
+        clientX: (col + 0.5) * charWidth,
+        clientY: (row + 0.5) * charHeight,
+      })
+    );
+  };
+  // Link lookups settle in microtasks, all of which run before this.
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  test('schedules nothing when idle and one frame for each source of change', async () => {
+    const { term, container, run, close, pending } = await openWithFakeFrames({
+      cols: 20,
+      rows: 5,
+    });
+    try {
+      expect(pending()).toBe(0);
+      term.write('1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7');
+      run();
+      const renderer = term.renderer!;
+      const range = { startX: 0, startY: 0, endX: 1, endY: 0 };
+      const sources: [string, () => void][] = [
+        ['write', () => term.write('x')],
+        ['resize', () => term.resize(21, 5)],
+        [
+          'scroll',
+          () => {
+            term.viewportY = 1;
+          },
+        ],
+        [
+          'scroll back',
+          () => {
+            term.viewportY = 0;
+          },
+        ],
+        ['selection', () => term.select(0, 0, 2)],
+        ['selection cleared', () => term.clearSelection()],
+        ['hyperlink hover', () => renderer.setHoveredHyperlinkId(1)],
+        ['link hover', () => renderer.setHoveredLinkRange(range)],
+        ['focus', () => term.textarea!.dispatchEvent(new FocusEvent('focus'))],
+        ['composition', () => (term as any).showComposition('a')],
+        ['theme', () => renderer.setTheme({ background: '#000000' })],
+        [
+          'font',
+          () => {
+            term.options.fontSize = 18;
+          },
+        ],
+        [
+          'cursor style',
+          () => {
+            term.options.cursorStyle = 'bar';
+          },
+        ],
+        [
+          'context restore',
+          () => container.querySelector('canvas')!.dispatchEvent(new Event('contextrestored')),
+        ],
+        ['external render', () => renderer.render(term.wasmTerm!)],
+        ['clear', () => term.clear()],
+        ['direct write', () => term.wasmTerm!.write('y')],
+        ['reset', () => term.reset()],
+      ];
+      for (const [name, change] of sources) {
+        change();
+        expect([name, pending()]).toEqual([name, 1]);
+        run();
+        expect([name, pending()]).toEqual([name, 0]);
+      }
+    } finally {
+      close();
+    }
+  });
+
+  test('a static selection is idle and is not repainted by a later frame', async () => {
+    const { term, container, run, close, pending } = await openWithFakeFrames({
+      cols: 20,
+      rows: 5,
+    });
+    try {
+      term.write('selected');
+      term.selectAll();
+      run();
+      expect(pending()).toBe(0);
+      const ctx = container.querySelector('canvas')!.getContext('2d')!;
+      const text = spyOn(ctx, 'fillText');
+      term.invalidate();
+      run();
+      expect(text).not.toHaveBeenCalled();
+      expect(pending()).toBe(0);
+      text.mockRestore();
+    } finally {
+      close();
+    }
+  });
+
+  test('runs write callbacks in order after the frame, with or without output', async () => {
+    const { term, run, close, pending } = await openWithFakeFrames({ cols: 20, rows: 5 });
+    try {
+      const order: string[] = [];
+      const render = spyOn(term.renderer!, 'render').mockImplementation(() => {
+        order.push('render');
+      });
+      term.write('a', () => order.push('first'));
+      term.write('\x1b[0m', () => order.push('second'));
+      run();
+      expect(order).toEqual(['render', 'first', 'second']);
+      expect(pending()).toBe(0);
+      render.mockRestore();
+    } finally {
+      close();
+    }
+  });
+
+  test('repaints the cursor on each blink', async () => {
+    const interval = spyOn(window, 'setInterval');
+    const { container, run, close, pending } = await openWithFakeFrames({ cursorBlink: true });
+    try {
+      const blink = interval.mock.calls.find(([, delay]) => delay === 530)![0] as () => void;
+      const ctx = container.querySelector('canvas')!.getContext('2d')!;
+      const clear = spyOn(ctx, 'clearRect');
+      for (let i = 0; i < 2; i++) {
+        clear.mockClear();
+        blink();
+        expect(pending()).toBe(1);
+        run();
+        expect(clear).toHaveBeenCalled();
+        expect(pending()).toBe(0);
+      }
+      clear.mockRestore();
+    } finally {
+      close();
+      interval.mockRestore();
+    }
+  });
+
+  test('reads nothing inside one cell, and looks again after output', async () => {
+    const { term, container, run, close } = await openWithFakeFrames({ cols: 40, rows: 5 });
+    try {
+      move(term, 2, 0);
+      await settle();
+      const canvas = container.querySelector('canvas')!;
+      expect(canvas.style.cursor).toBe('text');
+
+      const line = spyOn(term.wasmTerm!, 'getLine');
+      move(term, 2, 0);
+      expect(line).not.toHaveBeenCalled();
+      line.mockRestore();
+
+      term.write('https://example.test/page');
+      run();
+      move(term, 2, 0);
+      await settle();
+      expect(canvas.style.cursor).toBe('pointer');
+    } finally {
+      close();
+    }
+  });
+
+  test('ignores a link answer that arrives after a newer lookup', async () => {
+    const { term, close } = await openWithFakeFrames({ cols: 40, rows: 5 });
+    try {
+      const answers = new Map<number, () => void>();
+      const hovered: number[] = [];
+      term.registerLinkProvider({
+        provideLinks(y, callback) {
+          answers.set(y, () =>
+            callback([
+              {
+                text: `${y}`,
+                range: { start: { x: 0, y }, end: { x: 5, y } },
+                activate() {},
+                hover: (isHovered) => {
+                  if (isHovered) hovered.push(y);
+                },
+              },
+            ])
+          );
+        },
+      });
+      move(term, 1, 0);
+      await settle();
+      move(term, 1, 1);
+      await settle();
+      answers.get(1)!();
+      await settle();
+      answers.get(0)!();
+      await settle();
+      expect(hovered).toEqual([1]);
+    } finally {
+      close();
+    }
+  });
+});
+
 // ==========================================================================
 // xterm.js Compatibility: Echo Latency Optimization
 // ==========================================================================

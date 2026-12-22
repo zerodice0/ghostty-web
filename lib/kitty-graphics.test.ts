@@ -156,20 +156,24 @@ describe('Kitty graphics', () => {
     }
   });
 
-  test('hover scanning and text read the same rows at a fractional scroll position', () => {
+  test('hover repaint reads the same rows as text at a fractional scroll position', () => {
     term.write('\x1b[4;1H\r\n\x1b[1;1H\x1b]8;;https://example.test\x1b\\X\x1b]8;;\x1b\\');
     const linkId = term.getLine(0)?.[0].hyperlink_id ?? 0;
     expect(linkId).toBeGreaterThan(0);
+    renderer.render(term, true, 1.5, term);
     const line = spyOn(term, 'getLine');
     const viewport = spyOn(term, 'getViewport');
     const history = spyOn(term, 'getScrollbackLine');
+    const underline = spyOn(ctx, 'stroke');
     try {
       renderer.setHoveredHyperlinkId(linkId);
-      renderer.render(term, true, 1.5, term);
-      expect(history.mock.calls).toEqual([[0], [0]]);
+      renderer.render(term, false, 1.5, term);
+      expect(underline).toHaveBeenCalledTimes(1);
+      expect(history.mock.calls).toEqual([[0]]);
       expect(line).not.toHaveBeenCalled();
       expect(viewport).toHaveBeenCalledTimes(1);
     } finally {
+      underline.mockRestore();
       history.mockRestore();
       line.mockRestore();
       viewport.mockRestore();

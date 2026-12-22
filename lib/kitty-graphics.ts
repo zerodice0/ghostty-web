@@ -73,6 +73,7 @@ export class GraphicsReader {
   // The inactive screen and offscreen placements can become visible again unchanged.
   private failedBitmaps?: [Map<number, bigint>, Map<number, bigint>];
   private checkedFailureGeneration?: bigint;
+  private nextFrameTime?: number;
 
   constructor(
     private wasm: GraphicsWasmExports,
@@ -90,6 +91,7 @@ export class GraphicsReader {
   }
 
   prepare(cellWidth: number, cellHeight: number): void {
+    this.nextFrameTime = undefined;
     this.setCellSize(cellWidth, cellHeight);
     const { wasm, terminal } = this;
     this.storage = wasm.ghostty_web_graphics_storage?.(terminal) ?? 0;
@@ -97,12 +99,23 @@ export class GraphicsReader {
     this.scratch ||= wasm.ghostty_wasm_alloc_u8_array(PLACEMENT_SIZE);
     if (this.scratch) {
       // The platform, not freestanding WASM, owns the monotonic clock.
-      wasm.ghostty_kitty_graphics_animation_tick?.(
+      const result = wasm.ghostty_kitty_graphics_animation_tick?.(
         this.storage,
         BigInt(Math.floor(performance.now())),
         this.scratch
       );
+      // GHOSTTY_SUCCESS: an animation is playing and wrote its next frame time.
+      if (result === 0) {
+        this.nextFrameTime = Number(
+          new DataView(this.memory.buffer).getBigUint64(this.scratch, true)
+        );
+      }
     }
+  }
+
+  /** When the next animation frame is due on the performance.now() clock, as of prepare(). */
+  getNextFrameTime(): number | undefined {
+    return this.nextFrameTime;
   }
 
   getMaxDimension(): number {
