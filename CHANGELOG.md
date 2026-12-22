@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.0-beardr.7
+
+### Features
+
+- Added `Terminal.invalidate()`, which requests one repaint for changes the terminal cannot observe, and the optional `getNextFrameTime()` on external graphics sources. Sources without it are still drawn every frame.
+
+### Performance Improvements
+
+- Draw only when the screen, selection, hover, cursor or an animation changes instead of on every animation frame.
+- Repaint only the rows whose selection or hyperlink highlight changed.
+- Reuse the converted viewport until the next write or resize, and skip pointer moves within one cell.
+
+### Bug Fixes
+
+- Ignore link lookups that finish after the pointer has moved on.
+
 ## 0.4.0-beardr.6
 
 ### Performance Improvements
