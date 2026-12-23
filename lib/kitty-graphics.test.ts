@@ -3,6 +3,7 @@ import { deflateSync } from 'node:zlib';
 import { Ghostty, type GhosttyTerminal } from './ghostty';
 import { CanvasRenderer } from './renderer';
 import { Terminal } from './terminal';
+import { readScrollbackLineInto } from './types';
 
 const PNG =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z/D/PwAG/gL+DHWJ3gAAAABJRU5ErkJggg==';
@@ -163,13 +164,13 @@ describe('Kitty graphics', () => {
     renderer.render(term, true, 1.5, term);
     const line = spyOn(term, 'getLine');
     const viewport = spyOn(term, 'getViewport');
-    const history = spyOn(term, 'getScrollbackLine');
+    const history = spyOn(term, readScrollbackLineInto);
     const underline = spyOn(ctx, 'stroke');
     try {
       renderer.setHoveredHyperlinkId(linkId);
       renderer.render(term, false, 1.5, term);
       expect(underline).toHaveBeenCalledTimes(1);
-      expect(history.mock.calls).toEqual([[0]]);
+      expect(history.mock.calls.map(([offset]) => offset)).toEqual([0]);
       expect(line).not.toHaveBeenCalled();
       expect(viewport).toHaveBeenCalledTimes(1);
     } finally {

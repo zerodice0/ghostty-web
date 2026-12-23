@@ -24,6 +24,7 @@ import {
   type RenderStateColors,
   type RenderStateCursor,
   type TerminalHandle,
+  readScrollbackLineInto,
 } from './types';
 
 // Re-export types for convenience
@@ -249,10 +250,7 @@ export class KeyEncoder {
 /**
  * GhosttyTerminal - High-performance terminal emulator
  *
- * Uses Ghostty's native RenderState for optimal performance:
- * - ONE call to update all state (renderStateUpdate)
- * - ONE call to get all cells (getViewport)
- * - No per-row WASM boundary crossings!
+ * Syncs Ghostty's native render state and decodes only stale rows.
  */
 export class GhosttyTerminal {
   private exports: GhosttyWasmExports;
@@ -274,10 +272,12 @@ export class GhosttyTerminal {
   /** Called after write() or resize(), the only ways screen contents change. */
   onChange?: () => void;
 
-  // getViewport() reuses the pool until the screen changes. A parse is only
-  // reusable once update() has synced the colors and size it is read with.
+  // Renderer dirtiness can be cleared before the cell pool consumes the same update.
   private stateSynced = false;
-  private viewportFresh = false;
+  private dirtyState = DirtyState.NONE;
+  private dirtyRows: Uint8Array;
+  private staleRows: Uint8Array;
+  private staleRowCount: number;
 
   constructor(
     exports: GhosttyWasmExports,
@@ -346,7 +346,10 @@ export class GhosttyTerminal {
     if (!this.handle) throw new Error('Failed to create terminal');
     this.graphics = new GraphicsReader(this.exports, this.memory, this.handle);
 
-    this.initCellPool();
+    this.dirtyRows = new Uint8Array(rows);
+    this.staleRows = new Uint8Array(rows).fill(1);
+    this.staleRowCount = rows;
+    this.growCellPool(this.cellPool, cols * rows);
   }
 
   get cols(): number {
@@ -375,12 +378,18 @@ export class GhosttyTerminal {
     this._rows = rows;
     this.exports.ghostty_web_terminal_resize(this.handle, cols, rows);
     this.invalidateBuffers();
-    this.initCellPool();
+    this.dirtyRows = new Uint8Array(rows);
+    this.staleRows = new Uint8Array(rows).fill(1);
+    this.staleRowCount = rows;
+    this.dirtyState = DirtyState.FULL;
+    const total = cols * rows;
+    if (this.cellPool.length > total) this.cellPool.length = total;
+    this.growCellPool(this.cellPool, total);
     this.handleScreenChange();
   }
 
   private handleScreenChange(): void {
-    this.stateSynced = this.viewportFresh = false;
+    this.stateSynced = false;
     this.onChange?.();
   }
 
@@ -403,9 +412,8 @@ export class GhosttyTerminal {
    * Update render state from terminal.
    *
    * This syncs the RenderState with the current Terminal state.
-   * The dirty state (full/partial/none) is stored in the WASM RenderState
-   * and can be queried via isRowDirty(). When dirty==full, isRowDirty()
-   * returns true for ALL rows.
+   * Renderer dirtiness accumulates across syncs and can be queried via
+   * isRowDirty(). A full update marks every row dirty.
    *
    * The WASM layer automatically detects screen switches (normal <-> alternate)
    * and returns FULL dirty state when switching screens (e.g., vim exit).
@@ -413,8 +421,32 @@ export class GhosttyTerminal {
    * Safe to call multiple times - dirty state persists until markClean().
    */
   update(): DirtyState {
-    this.stateSynced = true;
-    return this.exports.ghostty_web_render_state_update(this.handle) as DirtyState;
+    const ptr = this.ensureViewportBuffer(this._rows);
+    const dirty = this.exports.ghostty_web_render_state_update(this.handle, ptr, this._rows);
+    this.stateSynced = dirty >= 0;
+    if (dirty === DirtyState.NONE) return this.dirtyState;
+
+    if (dirty === DirtyState.PARTIAL) {
+      const changed = new Uint8Array(this.memory.buffer, ptr, this._rows);
+      for (let row = 0; row < this._rows; row++) {
+        if (changed[row] === 0) continue;
+        this.dirtyRows[row] = 1;
+        if (this.staleRows[row] === 0) {
+          this.staleRows[row] = 1;
+          this.staleRowCount++;
+        }
+      }
+      if (this.dirtyState === DirtyState.NONE) this.dirtyState = DirtyState.PARTIAL;
+    } else {
+      this.dirtyState = DirtyState.FULL;
+      this.staleRows.fill(1);
+      this.staleRowCount = this._rows;
+    }
+    return this.dirtyState;
+  }
+
+  private syncState(): DirtyState {
+    return this.stateSynced ? this.dirtyState : this.update();
   }
 
   /**
@@ -422,8 +454,7 @@ export class GhosttyTerminal {
    * Ensures render state is fresh by calling update().
    */
   getCursor(): RenderStateCursor {
-    // Call update() to ensure render state is fresh.
-    // This is safe to call multiple times - dirty state persists until markClean().
+    // Graphics preparation can change placements without a terminal write.
     this.update();
     return {
       x: this.exports.ghostty_web_render_state_get_cursor_x(this.handle),
@@ -457,50 +488,37 @@ export class GhosttyTerminal {
     };
   }
 
-  /**
-   * Check if a specific row is dirty
-   */
+  /** Check renderer dirtiness from the last update without decoding cells. */
   isRowDirty(y: number): boolean {
-    return this.exports.ghostty_web_render_state_is_row_dirty(this.handle, y);
+    return this.dirtyState === DirtyState.FULL || this.dirtyRows[y] === 1;
   }
 
-  /**
-   * Mark render state as clean (call after rendering)
-   */
+  /** Clear renderer dirtiness without marking unread cells up to date. */
   markClean(): void {
-    this.exports.ghostty_web_render_state_mark_clean(this.handle);
+    if (this.dirtyState === DirtyState.NONE) return;
+    this.dirtyState = DirtyState.NONE;
+    this.dirtyRows.fill(0);
   }
 
-  /**
-   * Get ALL viewport cells in ONE WASM call - the key performance optimization!
-   * Returns a reusable cell array (zero allocation after warmup).
-   */
+  /** Get all active cells as a reusable array, updating only stale rows. */
   getViewport(): GhosttyCell[] {
-    if (this.viewportFresh) return this.cellPool;
-    const totalCells = this._cols * this._rows;
-    const neededSize = totalCells * GhosttyTerminal.CELL_SIZE;
+    this.syncState();
+    if (!this.stateSynced || this.staleRowCount === 0) return this.cellPool;
 
-    // Ensure buffer is allocated
-    if (!this.viewportBufferPtr || this.viewportBufferSize < neededSize) {
-      if (this.viewportBufferPtr) {
-        this.exports.ghostty_wasm_free_u8_array(this.viewportBufferPtr, this.viewportBufferSize);
+    if (this.staleRowCount === this._rows) {
+      this.refreshCellRows(0, this._rows);
+    } else {
+      for (let start = 0; start < this._rows; ) {
+        if (this.staleRows[start] === 0) {
+          start++;
+          continue;
+        }
+        let end = start + 1;
+        while (end < this._rows && this.staleRows[end] === 1) end++;
+        if (!this.refreshCellRows(start, end)) break;
+        start = end;
       }
-      this.viewportBufferPtr = this.exports.ghostty_wasm_alloc_u8_array(neededSize);
-      this.viewportBufferSize = neededSize;
     }
-
-    // Get all cells in one call
-    const count = this.exports.ghostty_web_render_state_get_viewport(
-      this.handle,
-      this.viewportBufferPtr,
-      totalCells
-    );
-
-    if (count < 0) return this.cellPool;
-
-    // Parse cells into pool (reuses existing objects)
-    this.parseCellsIntoPool(this.viewportBufferPtr, totalCells);
-    this.viewportFresh = this.stateSynced;
     return this.cellPool;
   }
 
@@ -509,24 +527,24 @@ export class GhosttyTerminal {
   // ==========================================================================
 
   /**
-   * Get line - for compatibility, extracts from viewport.
-   * Ensures render state is fresh by calling update().
-   * Returns a COPY of the cells to avoid pool reference issues.
+   * Get a current active row as an independent snapshot.
    */
   getLine(y: number): GhosttyCell[] | null {
-    if (y < 0 || y >= this._rows) return null;
-    // Call update() to ensure render state is fresh.
-    // This is safe to call multiple times - dirty state persists until markClean().
-    this.update();
-    const viewport = this.getViewport();
+    if (!Number.isInteger(y) || y < 0 || y >= this._rows) return null;
+    this.syncState();
+    if (!this.stateSynced || (this.staleRows[y] === 1 && !this.refreshCellRows(y, y + 1))) {
+      return null;
+    }
+
     const start = y * this._cols;
-    // Return deep copies to avoid cell pool reference issues
-    return viewport.slice(start, start + this._cols).map((cell) => ({ ...cell }));
+    const cells = new Array<GhosttyCell>(this._cols);
+    for (let x = 0; x < this._cols; x++) cells[x] = { ...this.cellPool[start + x] };
+    return cells;
   }
 
   /** For compatibility with old API */
   isDirty(): boolean {
-    return this.update() !== DirtyState.NONE;
+    return this.syncState() !== DirtyState.NONE;
   }
 
   /**
@@ -534,7 +552,7 @@ export class GhosttyTerminal {
    * Note: This calls update() to ensure fresh state. Safe to call multiple times.
    */
   needsFullRedraw(): boolean {
-    return this.update() === DirtyState.FULL;
+    return this.syncState() === DirtyState.FULL;
   }
 
   /** Mark render state as clean after rendering */
@@ -579,59 +597,31 @@ export class GhosttyTerminal {
   }
 
   /**
-   * Get a line from the scrollback buffer.
-   * Ensures render state is fresh by calling update().
+   * Get a scrollback row as an independent snapshot.
    * @param offset 0 = oldest line, (length-1) = most recent scrollback line
    */
   getScrollbackLine(offset: number): GhosttyCell[] | null {
-    const neededSize = this._cols * GhosttyTerminal.CELL_SIZE;
+    return this[readScrollbackLineInto](offset);
+  }
 
-    // Ensure buffer is allocated
-    if (!this.viewportBufferPtr || this.viewportBufferSize < neededSize) {
-      if (this.viewportBufferPtr) {
-        this.exports.ghostty_wasm_free_u8_array(this.viewportBufferPtr, this.viewportBufferSize);
-      }
-      this.viewportBufferPtr = this.exports.ghostty_wasm_alloc_u8_array(neededSize);
-      this.viewportBufferSize = neededSize;
-    }
+  /** @internal */
+  [readScrollbackLineInto](offset: number, cells?: GhosttyCell[]): GhosttyCell[] | null {
+    this.syncState();
+    if (!this.stateSynced) return null;
 
-    // Call update() to ensure render state is fresh (needed for colors).
-    // This is safe to call multiple times - dirty state persists until markClean().
-    this.update();
-
+    const ptr = this.ensureViewportBuffer(this._cols * GhosttyTerminal.CELL_SIZE);
     const count = this.exports.ghostty_web_terminal_get_scrollback_line(
       this.handle,
       offset,
-      this.viewportBufferPtr,
+      ptr,
       this._cols
     );
-
     if (count < 0) return null;
 
-    // Parse cells
-    const cells: GhosttyCell[] = [];
-    const buffer = this.memory.buffer;
-    const u8 = new Uint8Array(buffer, this.viewportBufferPtr, count * GhosttyTerminal.CELL_SIZE);
-    const view = new DataView(buffer, this.viewportBufferPtr, count * GhosttyTerminal.CELL_SIZE);
-
-    for (let i = 0; i < count; i++) {
-      const cellOffset = i * GhosttyTerminal.CELL_SIZE;
-      cells.push({
-        codepoint: view.getUint32(cellOffset, true),
-        fg_r: u8[cellOffset + 4],
-        fg_g: u8[cellOffset + 5],
-        fg_b: u8[cellOffset + 6],
-        bg_r: u8[cellOffset + 7],
-        bg_g: u8[cellOffset + 8],
-        bg_b: u8[cellOffset + 9],
-        flags: u8[cellOffset + 10],
-        width: u8[cellOffset + 11],
-        hyperlink_id: view.getUint16(cellOffset + 12, true),
-        grapheme_len: u8[cellOffset + 14],
-        explicit_bg: u8[cellOffset + 15] === 1,
-      });
-    }
-
+    cells ??= [];
+    if (cells.length > count) cells.length = count;
+    this.growCellPool(cells, count);
+    this.parseCellsIntoPool(ptr, count, cells);
     return cells;
   }
 
@@ -785,36 +775,67 @@ export class GhosttyTerminal {
   // Private helpers
   // ==========================================================================
 
-  private initCellPool(): void {
-    const total = this._cols * this._rows;
-    if (this.cellPool.length < total) {
-      for (let i = this.cellPool.length; i < total; i++) {
-        this.cellPool.push({
-          codepoint: 0,
-          fg_r: 204,
-          fg_g: 204,
-          fg_b: 204,
-          bg_r: 0,
-          bg_g: 0,
-          bg_b: 0,
-          flags: 0,
-          width: 1,
-          hyperlink_id: 0,
-          grapheme_len: 0,
-          explicit_bg: false,
-        });
+  private ensureViewportBuffer(size: number): number {
+    if (this.viewportBufferSize < size) {
+      const ptr = this.exports.ghostty_wasm_alloc_u8_array(size);
+      if (ptr === 0) throw new Error('Failed to allocate cell buffer (out of memory)');
+      if (this.viewportBufferPtr) {
+        this.exports.ghostty_wasm_free_u8_array(this.viewportBufferPtr, this.viewportBufferSize);
       }
+      this.viewportBufferPtr = ptr;
+      this.viewportBufferSize = size;
+    }
+    return this.viewportBufferPtr;
+  }
+
+  private refreshCellRows(start: number, end: number): boolean {
+    const cellCount = (end - start) * this._cols;
+    const ptr = this.ensureViewportBuffer(cellCount * GhosttyTerminal.CELL_SIZE);
+    const count =
+      start === 0 && end === this._rows
+        ? this.exports.ghostty_web_render_state_get_viewport(this.handle, ptr, cellCount)
+        : this.exports.ghostty_web_render_state_get_row_range(
+            this.handle,
+            start,
+            end - start,
+            ptr,
+            cellCount
+          );
+    if (count !== cellCount) return false;
+
+    this.parseCellsIntoPool(ptr, count, this.cellPool, start * this._cols);
+    this.staleRows.fill(0, start, end);
+    this.staleRowCount -= end - start;
+    return true;
+  }
+
+  private growCellPool(cells: GhosttyCell[], count: number): void {
+    for (let i = cells.length; i < count; i++) {
+      cells.push({
+        codepoint: 0,
+        fg_r: 204,
+        fg_g: 204,
+        fg_b: 204,
+        bg_r: 0,
+        bg_g: 0,
+        bg_b: 0,
+        flags: 0,
+        width: 1,
+        hyperlink_id: 0,
+        grapheme_len: 0,
+        explicit_bg: false,
+      });
     }
   }
 
-  private parseCellsIntoPool(ptr: number, count: number): void {
+  private parseCellsIntoPool(ptr: number, count: number, cells: GhosttyCell[], start = 0): void {
     const buffer = this.memory.buffer;
     const u8 = new Uint8Array(buffer, ptr, count * GhosttyTerminal.CELL_SIZE);
     const view = new DataView(buffer, ptr, count * GhosttyTerminal.CELL_SIZE);
 
     for (let i = 0; i < count; i++) {
       const offset = i * GhosttyTerminal.CELL_SIZE;
-      const cell = this.cellPool[i];
+      const cell = cells[start + i];
       cell.codepoint = view.getUint32(offset, true);
       cell.fg_r = u8[offset + 4];
       cell.fg_g = u8[offset + 5];

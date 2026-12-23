@@ -1339,7 +1339,13 @@ export class Terminal implements ITerminalCore {
     if (!this.renderer || !this.wasmTerm) return false;
     this.isRendering = true;
     try {
-      this.renderer.render(this.wasmTerm, forceAll, this.viewportY, this, this.scrollbarOpacity);
+      this.renderer.render(
+        this.wasmTerm,
+        forceAll,
+        this.viewportY,
+        this.wasmTerm,
+        this.scrollbarOpacity
+      );
       this.scheduleTimedFrame(this.renderer.getNextFrameDelay());
       return true;
     } catch (error) {

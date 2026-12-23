@@ -3,6 +3,9 @@
  * Based on include/ghostty/vt/*.h from Ghostty repository
  */
 
+/** @internal Renderer-owned scrollback cells; never borrowed by public readers. */
+export const readScrollbackLineInto = Symbol();
+
 // ============================================================================
 // SGR (Select Graphic Rendition) Types
 // ============================================================================
@@ -418,8 +421,12 @@ export interface GhosttyWasmExports extends WebAssembly.Exports {
   ghostty_web_terminal_resize(terminal: TerminalHandle, cols: number, rows: number): void;
   ghostty_web_terminal_write(terminal: TerminalHandle, dataPtr: number, dataLen: number): void;
 
-  // RenderState API - high-performance rendering (ONE call gets ALL data)
-  ghostty_web_render_state_update(terminal: TerminalHandle): number; // 0=none, 1=partial, 2=full
+  // RenderState API. Partial updates write one dirty byte per active row.
+  ghostty_web_render_state_update(
+    terminal: TerminalHandle,
+    dirtyRowsPtr: number,
+    rowCapacity: number
+  ): number; // -1=error, 0=none, 1=partial, 2=full
   ghostty_web_render_state_get_cols(terminal: TerminalHandle): number;
   ghostty_web_render_state_get_rows(terminal: TerminalHandle): number;
   ghostty_web_render_state_get_cursor_x(terminal: TerminalHandle): number;
@@ -427,13 +434,18 @@ export interface GhosttyWasmExports extends WebAssembly.Exports {
   ghostty_web_render_state_get_cursor_visible(terminal: TerminalHandle): boolean;
   ghostty_web_render_state_get_bg_color(terminal: TerminalHandle): number; // 0xRRGGBB
   ghostty_web_render_state_get_fg_color(terminal: TerminalHandle): number; // 0xRRGGBB
-  ghostty_web_render_state_is_row_dirty(terminal: TerminalHandle, row: number): boolean;
-  ghostty_web_render_state_mark_clean(terminal: TerminalHandle): void;
   ghostty_web_render_state_get_viewport(
     terminal: TerminalHandle,
     bufPtr: number,
     bufLen: number
   ): number; // Returns total cells written or -1 on error
+  ghostty_web_render_state_get_row_range(
+    terminal: TerminalHandle,
+    startRow: number,
+    rowCount: number,
+    bufPtr: number,
+    bufLen: number
+  ): number;
   ghostty_web_render_state_get_grapheme(
     terminal: TerminalHandle,
     row: number,

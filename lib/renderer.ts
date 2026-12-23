@@ -27,8 +27,13 @@ import {
   rgbCss,
 } from './render-colors';
 import type { SelectionCoordinates, SelectionManager } from './selection-manager';
-import type { GhosttyCell, ILink } from './types';
-import { CellFlags, DEFAULT_KITTY_BITMAP_MEMORY_LIMIT } from './types';
+import {
+  CellFlags,
+  DEFAULT_KITTY_BITMAP_MEMORY_LIMIT,
+  type GhosttyCell,
+  type ILink,
+  readScrollbackLineInto,
+} from './types';
 
 const EMOJI_PRESENTATION = /^(?:\p{Emoji_Presentation}|\p{Emoji}\uFE0F)/u;
 const EMOJI_METRICS_CACHE_LIMIT = 512;
@@ -118,6 +123,7 @@ export interface IRenderable {
 export interface IScrollbackProvider {
   getScrollbackLine(offset: number): GhosttyCell[] | null;
   getScrollbackLength(): number;
+  [readScrollbackLineInto]?(offset: number, cells: GhosttyCell[]): GhosttyCell[] | null;
 }
 
 // ============================================================================
@@ -270,6 +276,7 @@ export class CanvasRenderer {
 
   // Hyperlink ids of each viewport row, as of the last time it was read for drawing.
   private rowHyperlinks: (number[] | undefined)[] = [];
+  private scrollbackCellRows: GhosttyCell[][] = [];
 
   // Link rendering state
   private hoveredHyperlinkId: number = 0;
@@ -517,15 +524,21 @@ export class CanvasRenderer {
     const dims = buffer.getDimensions();
     const scrollbackLength = scrollbackProvider ? scrollbackProvider.getScrollbackLength() : 0;
     const historyRows = Math.min(scrollbackLength, Math.floor(viewportY));
+    if (this.scrollbackCellRows.length > dims.rows) this.scrollbackCellRows.length = dims.rows;
     let viewport: readonly GhosttyCell[] | undefined;
     const readLine = (y: number): GhosttyCell[] | null => {
       if (y < historyRows && scrollbackProvider) {
-        return scrollbackProvider.getScrollbackLine(scrollbackLength - historyRows + y);
+        const offset = scrollbackLength - historyRows + y;
+        if (scrollbackProvider[readScrollbackLineInto]) {
+          // Graphics compositing can retain several rows until all layers are drawn.
+          this.scrollbackCellRows[y] ??= [];
+          return scrollbackProvider[readScrollbackLineInto](offset, this.scrollbackCellRows[y]);
+        }
+        return scrollbackProvider.getScrollbackLine(offset);
       }
       const row = y - historyRows;
       if (!buffer.getViewport) return buffer.getLine(row);
-      // getLine() on the WASM buffer copies and decodes the entire viewport.
-      // Borrow its pooled cells once instead, and only when a row needs drawing.
+      // Borrow pooled cells once instead of copying each row.
       viewport ??= buffer.getViewport();
       const start = row * dims.cols;
       return viewport.slice(start, start + dims.cols);
