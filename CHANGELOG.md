@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0-beardr.8
+
+### Performance Improvements
+
+- Export and decode only the rows that changed since the cells were last read, instead of the whole screen.
+- Read a single row for `getLine()` and reuse scrollback cells while drawing.
+
 ## 0.4.0-beardr.7
 
 ### Features
