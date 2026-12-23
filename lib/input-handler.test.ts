@@ -947,6 +947,21 @@ describe('InputHandler', () => {
     });
   });
 
+  test('encodes multibyte text supplied on a key event', () => {
+    const encoder = ghostty.createKeyEncoder();
+    try {
+      const bytes = encoder.encode({
+        key: Key.UNIDENTIFIED,
+        action: KeyAction.PRESS,
+        mods: Mods.NONE,
+        utf8: '한글',
+      });
+      expect(new TextDecoder().decode(bytes)).toBe('한글');
+    } finally {
+      encoder.dispose();
+    }
+  });
+
   describe('Modifier Combinations', () => {
     test('handles Ctrl+Shift combinations', () => {
       const handler = new InputHandler(

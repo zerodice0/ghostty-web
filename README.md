@@ -1,6 +1,6 @@
 # @zerodice0/ghostty-web
 
-This fork of [coder/ghostty-web](https://github.com/coder/ghostty-web) uses Ghostty v1.4.0 and adds Kitty graphics. Set `kittyImageStorageLimit`, `kittyBitmapMemoryLimit`, and `kittyPlacementLimit` on `Terminal` to tune the image storage, bitmap memory, and placement limits.
+This fork of [coder/ghostty-web](https://github.com/coder/ghostty-web) uses [zerodice0/ghostty](https://github.com/zerodice0/ghostty) and adds Kitty graphics. Set `kittyImageStorageLimit`, `kittyBitmapMemoryLimit`, and `kittyPlacementLimit` on `Terminal` to tune the image storage, bitmap memory, and placement limits.
 
 [Ghostty](https://github.com/ghostty-org/ghostty) for the web with [xterm.js](https://github.com/xtermjs/xterm.js) API compatibility — giving you a proper VT100 implementation in the browser.
 
@@ -89,7 +89,7 @@ Ordinary blur sends a native commit if the browser ended composition before blur
 
 ## Development
 
-ghostty-web builds the `libghostty-vt` WASM target from the Ghostty v1.4.0 submodule. A [compatibility patch](./patches/ghostty-wasm-api.patch) exposes the packed cell layout used by the Web renderer. Use the WASM file built alongside the library; the upstream WASM artifact exposes a different terminal and rendering API.
+ghostty-web builds the `libghostty-vt` WASM target from [zerodice0/ghostty at `30902c22d0987030024d6895d5de2f22c2529c27`](https://github.com/zerodice0/ghostty/tree/30902c22d0987030024d6895d5de2f22c2529c27). A [compatibility patch](./patches/ghostty-wasm-api.patch) exposes the packed cell layout used by the Web renderer. Use the WASM file built alongside the library; the upstream WASM artifact exposes a different terminal and rendering API.
 
 > Requires Zig 0.17.0 and Bun.
 

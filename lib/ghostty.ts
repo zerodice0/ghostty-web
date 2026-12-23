@@ -178,10 +178,12 @@ export class KeyEncoder {
 
   setOption(option: KeyEncoderOption, value: boolean | number): void {
     const valuePtr = this.exports.ghostty_wasm_alloc_u8();
-    const view = new DataView(this.exports.memory.buffer);
-    view.setUint8(valuePtr, typeof value === 'boolean' ? (value ? 1 : 0) : value);
-    this.exports.ghostty_key_encoder_setopt(this.encoder, option, valuePtr);
+    if (valuePtr === 0) throw new Error('Failed to allocate key encoder option');
+    new Uint8Array(this.exports.memory.buffer)[valuePtr] = Number(value);
+    // The native enum reserves zero for INVALID; the public Web enum does not.
+    const result = this.exports.ghostty_key_encoder_set(this.encoder, option + 1, valuePtr);
     this.exports.ghostty_wasm_free_u8(valuePtr);
+    if (result !== 0) throw new Error(`Failed to set key encoder option: ${result}`);
   }
 
   setKittyFlags(flags: KittyKeyFlags): void {
@@ -189,54 +191,54 @@ export class KeyEncoder {
   }
 
   encode(event: KeyEvent): Uint8Array {
-    const eventPtrPtr = this.exports.ghostty_wasm_alloc_opaque();
-    const createResult = this.exports.ghostty_key_event_new(0, eventPtrPtr);
-    if (createResult !== 0) throw new Error(`Failed to create key event: ${createResult}`);
-
-    const view = new DataView(this.exports.memory.buffer);
-    const eventPtr = view.getUint32(eventPtrPtr, true);
-    this.exports.ghostty_wasm_free_opaque(eventPtrPtr);
-
-    this.exports.ghostty_key_event_set_action(eventPtr, event.action);
-    this.exports.ghostty_key_event_set_key(eventPtr, event.key);
-    this.exports.ghostty_key_event_set_mods(eventPtr, event.mods);
-
-    if (event.utf8) {
-      const encoder = new TextEncoder();
-      const utf8Bytes = encoder.encode(event.utf8);
-      const utf8Ptr = this.exports.ghostty_wasm_alloc_u8_array(utf8Bytes.length);
-      new Uint8Array(this.exports.memory.buffer).set(utf8Bytes, utf8Ptr);
-      this.exports.ghostty_key_event_set_utf8(eventPtr, utf8Ptr, utf8Bytes.length);
-      this.exports.ghostty_wasm_free_u8_array(utf8Ptr, utf8Bytes.length);
-    }
-
+    const wasm = this.exports;
     const bufferSize = 32;
-    const bufPtr = this.exports.ghostty_wasm_alloc_u8_array(bufferSize);
-    const writtenPtr = this.exports.ghostty_wasm_alloc_usize();
+    const text = event.utf8 ? new TextEncoder().encode(event.utf8) : undefined;
+    const wordSize = Uint32Array.BYTES_PER_ELEMENT; // wasm32 pointers and usize
+    const stringSize = text ? 2 * wordSize : 0;
+    const scratchSize = bufferSize + wordSize + stringSize + (text?.length ?? 0);
 
-    const encodeResult = this.exports.ghostty_key_encoder_encode(
-      this.encoder,
-      eventPtr,
-      bufPtr,
-      bufferSize,
-      writtenPtr
-    );
+    const eventPtrPtr = wasm.ghostty_wasm_alloc_opaque();
+    if (eventPtrPtr === 0) throw new Error('Failed to allocate key event slot');
+    const createResult = wasm.ghostty_key_event_new(0, eventPtrPtr);
+    const eventPtr = new DataView(wasm.memory.buffer).getUint32(eventPtrPtr, true);
+    wasm.ghostty_wasm_free_opaque(eventPtrPtr);
+    if (createResult !== 0) throw new Error(`Failed to create key event: ${createResult}`);
+    const scratch = wasm.ghostty_wasm_alloc_u8_array(scratchSize);
+    try {
+      if (scratch === 0) throw new Error('Failed to allocate key encoder scratch space');
+      wasm.ghostty_key_event_set_action(eventPtr, event.action);
+      wasm.ghostty_key_event_set_key(eventPtr, event.key);
+      wasm.ghostty_key_event_set_mods(eventPtr, event.mods);
 
-    if (encodeResult !== 0) {
-      this.exports.ghostty_wasm_free_u8_array(bufPtr, bufferSize);
-      this.exports.ghostty_wasm_free_usize(writtenPtr);
-      this.exports.ghostty_key_event_free(eventPtr);
-      throw new Error(`Failed to encode key: ${encodeResult}`);
+      const writtenPtr = scratch + bufferSize;
+      if (text) {
+        const stringPtr = writtenPtr + wordSize;
+        const textPtr = stringPtr + stringSize;
+        const view = new DataView(wasm.memory.buffer);
+        // wasm32 passes GhosttyString { ptr, len } indirectly. The event
+        // borrows the bytes, so keep them alive until encoding is done.
+        view.setUint32(stringPtr, textPtr, true);
+        view.setUint32(stringPtr + wordSize, text.length, true);
+        new Uint8Array(wasm.memory.buffer, textPtr, text.length).set(text);
+        wasm.ghostty_key_event_set_utf8(eventPtr, stringPtr);
+      }
+
+      const result = wasm.ghostty_key_encoder_encode(
+        this.encoder,
+        eventPtr,
+        scratch,
+        bufferSize,
+        writtenPtr
+      );
+      if (result !== 0) throw new Error(`Failed to encode key: ${result}`);
+
+      const bytesWritten = new DataView(wasm.memory.buffer).getUint32(writtenPtr, true);
+      return new Uint8Array(wasm.memory.buffer, scratch, bytesWritten).slice();
+    } finally {
+      wasm.ghostty_key_event_free(eventPtr);
+      wasm.ghostty_wasm_free_u8_array(scratch, scratchSize);
     }
-
-    const bytesWritten = view.getUint32(writtenPtr, true);
-    const encoded = new Uint8Array(this.exports.memory.buffer, bufPtr, bytesWritten).slice();
-
-    this.exports.ghostty_wasm_free_u8_array(bufPtr, bufferSize);
-    this.exports.ghostty_wasm_free_usize(writtenPtr);
-    this.exports.ghostty_key_event_free(eventPtr);
-
-    return encoded;
   }
 
   dispose(): void {

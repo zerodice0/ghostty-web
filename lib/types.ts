@@ -393,7 +393,7 @@ export interface GhosttyWasmExports extends WebAssembly.Exports {
   // Key encoder
   ghostty_key_encoder_new(allocator: number, encoderPtrPtr: number): number;
   ghostty_key_encoder_free(encoder: number): void;
-  ghostty_key_encoder_setopt(encoder: number, option: number, valuePtr: number): number;
+  ghostty_key_encoder_set(encoder: number, option: number, valuePtr: number): number;
   ghostty_key_encoder_encode(
     encoder: number,
     eventPtr: number,
@@ -405,10 +405,10 @@ export interface GhosttyWasmExports extends WebAssembly.Exports {
   // Key event
   ghostty_key_event_new(allocator: number, eventPtrPtr: number): number;
   ghostty_key_event_free(event: number): void;
-  ghostty_key_event_set_action(event: number, action: number): void;
-  ghostty_key_event_set_key(event: number, key: number): void;
-  ghostty_key_event_set_mods(event: number, mods: number): void;
-  ghostty_key_event_set_utf8(event: number, ptr: number, len: number): void;
+  ghostty_key_event_set_action(event: number, action: number): number;
+  ghostty_key_event_set_key(event: number, key: number): number;
+  ghostty_key_event_set_mods(event: number, mods: number): number;
+  ghostty_key_event_set_utf8(event: number, stringPtr: number): number;
 
   // Terminal lifecycle
   ghostty_web_terminal_new(cols: number, rows: number): TerminalHandle;

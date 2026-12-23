@@ -8,7 +8,7 @@ The Safari and iPad event sequences in `lib/ime.test.ts` are adapted from [Ovis]
 
 ## Ghostty (MIT)
 
-The WebAssembly binary contains [Ghostty v1.4.0](https://github.com/ghostty-org/ghostty/tree/v1.4.0) at commit `83fb95624b0439ee660c2679b43b38c8b63769cd`, with this fork's WebAssembly adapter patch applied to `libghostty-vt`.
+The WebAssembly binary contains [zerodice0/ghostty](https://github.com/zerodice0/ghostty/tree/30902c22d0987030024d6895d5de2f22c2529c27) at commit `30902c22d0987030024d6895d5de2f22c2529c27`, a fork of [Ghostty](https://github.com/ghostty-org/ghostty), with this package's WebAssembly adapter patch applied to `libghostty-vt`.
 
 ```text
 MIT License
@@ -254,7 +254,7 @@ Apache 2 license
 
 ## uucode (MIT)
 
-[uucode](https://github.com/jacobsandlund/uucode/tree/ea62149739404a73c202b48a33bf6dd2af4bd9b0) provides grapheme segmentation and Unicode data for the generated lookup tables.
+[uucode](https://github.com/jacobsandlund/uucode/tree/1fb73433bba5d93366c57f23ff2e9d7939746500) provides grapheme segmentation and Unicode data for the generated lookup tables.
 
 ```text
 MIT License
