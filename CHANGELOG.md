@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0-beardr.9
+
+### Features
+
+- Build the terminal core from the zerodice0/ghostty fork.
+
 ## 0.4.0-beardr.8
 
 ### Performance Improvements
